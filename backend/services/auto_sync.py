@@ -1,8 +1,9 @@
 """Auto-sync background service.
 
 When the archive server is reachable (the car is home), each check archives new
-dashcam clips and then, if music auto-sync is on, copies any indexed music that
-isn't on the drive yet. A music job cut short by a drive-away resumes this way.
+dashcam clips, frees dashcam space by deleting events already verified on the NAS
+if the drive is running low, and then, if music auto-sync is on, copies any
+indexed music that isn't on the drive yet. A music job cut short by a drive-away resumes this way.
 """
 
 import asyncio
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 
 from backend import database
 from backend.config import settings
-from backend.services import dashcam_archive, music_index, music_sync, script_runner
+from backend.services import cam_purge, dashcam_archive, music_index, music_sync, script_runner
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 _SETTING_ENABLED = "auto_sync_enabled"
 _SETTING_INTERVAL = "auto_sync_check_interval"
 _SETTING_MUSIC = "auto_sync_music_enabled"
+_SETTING_PURGE = "auto_sync_purge_enabled"
 
 # Wait this long after a music job ends badly before starting another, so a NAS that
 # flaps or a file that always fails can't bounce the USB gadget every few minutes.
@@ -35,6 +37,7 @@ _state: dict = {
     "enabled": True,
     "check_interval": 300,  # seconds
     "music_enabled": True,
+    "purge_enabled": True,
     "running": False,
     "last_check_at": None,
     "last_action": None,
@@ -59,6 +62,9 @@ async def load_persisted() -> None:
     music = await database.get_setting(_SETTING_MUSIC)
     if music is not None:
         _state["music_enabled"] = music == "true"
+    purge = await database.get_setting(_SETTING_PURGE)
+    if purge is not None:
+        _state["purge_enabled"] = purge == "true"
 
 
 def get_status() -> dict:
@@ -67,6 +73,8 @@ def get_status() -> dict:
         "enabled": _state["enabled"],
         "check_interval": _state["check_interval"],
         "music_enabled": _state["music_enabled"],
+        "purge_enabled": _state["purge_enabled"],
+        "last_purge": dict(cam_purge.last_purge),
         "running": _state["running"],
         "last_check_at": _state["last_check_at"],
         "last_action": _state["last_action"],
@@ -78,6 +86,7 @@ async def configure(
     enabled: bool | None = None,
     check_interval: int | None = None,
     music_enabled: bool | None = None,
+    purge_enabled: bool | None = None,
 ) -> dict:
     """Update auto-sync configuration and persist it so it survives a reboot.
 
@@ -85,6 +94,7 @@ async def configure(
         enabled: Enable or disable auto-sync.
         check_interval: Seconds between checks (minimum 60).
         music_enabled: Copy unsynced music after each archive check.
+        purge_enabled: Delete NAS-verified events when the dashcam drive runs low.
 
     Returns:
         Updated status dict.
@@ -103,6 +113,11 @@ async def configure(
         _state["music_enabled"] = music_enabled
         await database.set_setting(_SETTING_MUSIC, "true" if music_enabled else "false")
         logger.info("Music auto-sync %s", "enabled" if music_enabled else "disabled")
+
+    if purge_enabled is not None:
+        _state["purge_enabled"] = purge_enabled
+        await database.set_setting(_SETTING_PURGE, "true" if purge_enabled else "false")
+        logger.info("Dashcam auto-purge %s", "enabled" if purge_enabled else "disabled")
 
     return get_status()
 
@@ -210,6 +225,11 @@ async def _check_and_sync() -> None:
     # Dashcam first: the music sync takes the USB gadget down for its whole run.
     if not await _wait_for_archive(ARCHIVE_WAIT_SEC):
         return
+
+    # Free space before music: both take the gadget down, and a full dashcam drive
+    # stops the car saving events.
+    if _state["purge_enabled"]:
+        await cam_purge.run()
 
     if _state["music_enabled"]:
         await _maybe_sync_music()

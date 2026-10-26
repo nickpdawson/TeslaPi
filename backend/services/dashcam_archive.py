@@ -17,12 +17,21 @@ from backend.services import share_browser
 
 logger = logging.getLogger(__name__)
 
+# Set by cam_purge while it owns the cam image read-write (gadget down). Lives here so
+# the archive and music paths can check it without importing cam_purge.
+purge_active: dict = {"running": False}
+
 # Active archive tracking
 _active_archive: dict = {
     "job_id": None,
     "process": None,
     "cancelled": False,
 }
+
+# Free space on the cam filesystem as of the last archive pass. The archive job is the
+# only regular reader of the image, so it records this for the purge step and status;
+# the backing file's allocated size says nothing (it's always ~fully allocated).
+cam_space: dict = {"free_bytes": None, "total_bytes": None, "checked_at": None}
 
 CAM_IMAGE = "/backingfiles/cam_disk.bin"
 CAM_MOUNT = "/mnt/cam"
@@ -108,6 +117,8 @@ async def start_archive(
     """
     if _active_archive["job_id"] is not None:
         raise RuntimeError("An archive is already in progress")
+    if purge_active["running"]:
+        raise RuntimeError("Dashcam space is being freed; try again in a minute")
 
     # NOTE: the inherited teslausb archiveloop daemon (enabled by default — see
     # teslapi_plan.md "the archive loop is preserved") is the canonical dashcam
@@ -212,6 +223,8 @@ async def _run_archive(job_id: int, delete_after: bool) -> None:
             cam_we_mounted = True
 
         try:
+            _record_cam_space()
+
             # Step 2: Discover unarchived clips
             unarchived = await _discover_unarchived(db_path)
 
@@ -365,6 +378,17 @@ async def _run_archive(job_id: int, delete_after: bool) -> None:
         _active_archive["cancelled"] = False
 
 
+def _record_cam_space() -> None:
+    try:
+        st = os.statvfs(CAM_MOUNT)
+    except OSError as exc:
+        logger.warning("Could not read free space on %s: %s", CAM_MOUNT, exc)
+        return
+    cam_space["free_bytes"] = st.f_bavail * st.f_frsize
+    cam_space["total_bytes"] = st.f_blocks * st.f_frsize
+    cam_space["checked_at"] = datetime.now(timezone.utc).isoformat()
+
+
 async def _run_archive_dev(job_id: int, db_path: str) -> None:
     """Simulate archive with progress updates in dev mode."""
     total_clips = 47
@@ -463,6 +487,8 @@ async def get_archive_status() -> dict:
         "total_bytes": 0,
         "server_name": "",
         "server_reachable": False,
+        "cam_free_bytes": cam_space["free_bytes"],
+        "cam_total_bytes": cam_space["total_bytes"],
     }
 
     # Get archive server name from config

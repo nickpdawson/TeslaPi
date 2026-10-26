@@ -8,6 +8,8 @@ interface AutoSyncStatus {
   enabled: boolean;
   check_interval: number;
   music_enabled: boolean;
+  purge_enabled: boolean;
+  last_purge: { at: string | null; events: number; bytes: number; error: string | null };
   running: boolean;
   last_check_at: string | null;
   last_action: string | null;
@@ -36,7 +38,7 @@ export function AutoSyncSettings() {
     load();
   }, [load]);
 
-  async function updateConfig(patch: { enabled?: boolean; check_interval?: number; music_enabled?: boolean }) {
+  async function updateConfig(patch: { enabled?: boolean; check_interval?: number; music_enabled?: boolean; purge_enabled?: boolean }) {
     setSaving(true);
     try {
       const s = await put<AutoSyncStatus>('/auto-sync/config', patch);
@@ -98,6 +100,26 @@ export function AutoSyncSettings() {
         justifyContent: 'space-between',
         marginBottom: 'var(--space-2)',
       }}>
+        <span class="text-sm">Free dashcam space automatically</span>
+        <Toggle
+          checked={status.purge_enabled}
+          onChange={(v) => updateConfig({ purge_enabled: v })}
+          disabled={saving || !status.enabled}
+        />
+      </div>
+      <p class="text-sm text-secondary" style={{ marginBottom: 'var(--space-4)' }}>
+        The car never deletes saved or Sentry clips, so the drive fills and it stops saving
+        new ones. When less than 20% is free, TeslaPi deletes the oldest events until 30% is
+        free, but only events whose every file is on the NAS with the same size and time.
+        The car's USB drives are offline for a minute or so while this runs.
+      </p>
+
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginBottom: 'var(--space-2)',
+      }}>
         <span class="text-sm">Copy new music after archiving</span>
         <Toggle
           checked={status.music_enabled}
@@ -142,6 +164,13 @@ export function AutoSyncSettings() {
       <div class="text-secondary" style={{ marginTop: 'var(--space-4)', fontSize: 'var(--text-xs)' }}>
         <div>Loop: {status.running ? 'running' : 'stopped'}</div>
         {status.last_action && <div>Last action: {status.last_action}</div>}
+        {status.last_purge.at && (
+          <div>
+            Last space check: {status.last_purge.error
+              ? `failed: ${status.last_purge.error}`
+              : `deleted ${status.last_purge.events} event(s), ${(status.last_purge.bytes / 1e9).toFixed(1)} GB`}
+          </div>
+        )}
       </div>
     </div>
   );

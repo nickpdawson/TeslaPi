@@ -210,9 +210,9 @@ async def test_ensure_image_unmounted_release_gate(monkeypatch):
         return _R(0)
     monkeypatch.setattr(ms.script_runner, "run", _fake_run)
 
-    async def _detach_ok(_ctx):
+    async def _detach_ok(_ctx, _image=None):
         return True
-    async def _detach_fail(_ctx):
+    async def _detach_fail(_ctx, _image=None):
         return False
 
     # 1) unmounted AND loops detached -> released (True)

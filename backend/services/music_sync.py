@@ -276,6 +276,9 @@ async def start_sync(
     """
     if _active_sync["job_id"] is not None:
         raise RuntimeError("A sync is already in progress")
+    from backend.services import dashcam_archive
+    if dashcam_archive.purge_active["running"]:
+        raise RuntimeError("Dashcam space is being freed; try again in a minute")
 
     # Refuse while the library is indexing: a sync marking files synced=1 must not
     # overlap a re-index resetting synced=0 for changed files, or the reset is lost
@@ -1131,12 +1134,12 @@ def _mountinfo_has_target(lines, target: str) -> bool:
     return False
 
 
-async def _image_loop_devices() -> list[str] | None:
-    """Return the loop devices currently backed by the music image, or None if it
+async def _image_loop_devices(image: str = MUSIC_IMAGE) -> list[str] | None:
+    """Return the loop devices currently backed by ``image``, or None if it
     could not be determined. Empty list means none are attached. ``losetup -j``
     exits 0 with empty output when there are no matches; a non-zero exit is an error
     we must not mistake for "no loops"."""
-    res = await script_runner.run("losetup", ["-j", MUSIC_IMAGE], timeout=5)
+    res = await script_runner.run("losetup", ["-j", image], timeout=5)
     if res.returncode != 0:
         # util-linux `losetup -j` exits 0 (with empty output) when there are simply
         # no matches, so a non-zero exit is a real error — binary missing, timeout,
@@ -1151,63 +1154,68 @@ async def _image_loop_devices() -> list[str] | None:
     return devs
 
 
-async def _detach_image_loops(log_ctx: str) -> bool:
-    """Detach every loop device bound to the music image and CONFIRM none remain.
+async def _detach_image_loops(log_ctx: str, image: str = MUSIC_IMAGE) -> bool:
+    """Detach every loop device bound to ``image`` and CONFIRM none remain.
     Returns True only when the image is verified free of loop devices; False on any
     detach failure or if the state can't be confirmed. Safe to call only while the
     gadget is disabled (the gadget owns no loop then). A lingering loop can write
     back to the image, so a False result must block re-presenting it to the car."""
-    devs = await _image_loop_devices()
+    devs = await _image_loop_devices(image)
     if devs is None:
-        logger.warning("%s: could not enumerate loop devices for %s; treating as still attached", log_ctx, MUSIC_IMAGE)
+        logger.warning("%s: could not enumerate loop devices for %s; treating as still attached", log_ctx, image)
         return False
     for dev in devs:
         logger.info("%s: detaching loop %s", log_ctx, dev)
         await script_runner.run("losetup", ["-d", dev], timeout=5)
-    remaining = await _image_loop_devices()
+    remaining = await _image_loop_devices(image)
     if remaining is None:
-        logger.warning("%s: could not verify loop detach for %s; treating as still attached", log_ctx, MUSIC_IMAGE)
+        logger.warning("%s: could not verify loop detach for %s; treating as still attached", log_ctx, image)
         return False
     if remaining:
-        logger.warning("%s: loop device(s) still bound to %s after detach: %s", log_ctx, MUSIC_IMAGE, remaining)
+        logger.warning("%s: loop device(s) still bound to %s after detach: %s", log_ctx, image, remaining)
         return False
     return True
 
 
-async def _ensure_image_unmounted(log_ctx: str = "image release", retries: int = 5) -> bool:
-    """Unmount the music image and POSITIVELY confirm it is gone before the gadget is
+async def _ensure_image_unmounted(
+    log_ctx: str = "image release",
+    retries: int = 5,
+    image: str = MUSIC_IMAGE,
+    mount: str = MUSIC_MOUNT,
+) -> bool:
+    """Unmount ``image`` from ``mount`` and POSITIVELY confirm it is gone before the gadget is
     re-presented. Flushes with ``sync`` and retries; returns True only on a definite
     "not mounted" reading (never on an undeterminable check — that is treated as
     still mounted so we fail safe). Deliberately does NOT use lazy umount — a lazy
     detach can leave writes in flight, exactly the corruption we guard against.
-    Caller must hold ``_image_mount_lock``."""
+    For the music image the caller must hold ``_image_mount_lock``."""
     for i in range(retries):
-        state = _path_mount_state(MUSIC_MOUNT)
+        state = _path_mount_state(mount)
         if state is False:
             # Confirmed unmounted. Only declare it released once we've also verified
             # no loop device is still bound to the image — a lingering loop can write
             # back behind the gadget's back. A detach failure keeps us in the retry
             # loop (and ultimately returns False → gadget stays down).
-            if await _detach_image_loops(log_ctx):
+            if await _detach_image_loops(log_ctx, image):
                 return True
             logger.warning(
                 "%s: %s unmounted but a loop device is still attached (attempt %d/%d)",
-                log_ctx, MUSIC_MOUNT, i + 1, retries,
+                log_ctx, mount, i + 1, retries,
             )
             await asyncio.sleep(1)
             continue
         if state is None:
             logger.warning(
                 "%s: could not determine mount state of %s (attempt %d/%d); treating as still mounted",
-                log_ctx, MUSIC_MOUNT, i + 1, retries,
+                log_ctx, mount, i + 1, retries,
             )
         else:  # definitely mounted — flush and unmount
             await script_runner.run("sync", [], timeout=30)
-            res = await script_runner.run("umount", [MUSIC_MOUNT], timeout=15)
+            res = await script_runner.run("umount", [mount], timeout=15)
             if res.returncode != 0:
                 logger.warning(
                     "%s: umount %s failed (attempt %d/%d): %s",
-                    log_ctx, MUSIC_MOUNT, i + 1, retries, res.stderr,
+                    log_ctx, mount, i + 1, retries, res.stderr,
                 )
         await asyncio.sleep(1)
     return False
