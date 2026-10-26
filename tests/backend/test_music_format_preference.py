@@ -246,6 +246,7 @@ def _spy_start_sync(monkeypatch):
 
     async def fake_start_sync(paths, mode, db_path):
         captured["paths"] = list(paths)
+        captured["mode"] = mode
         return 42
 
     monkeypatch.setattr(ms, "start_sync", fake_start_sync)
@@ -273,7 +274,28 @@ def test_sync_new_skips_albums_whose_only_unsynced_files_are_skipped_flacs(
 
     r = client.post("/api/music/sync/new")
     assert r.status_code == 200
-    assert set(captured["paths"]) == {"/B/y", "/C/z"}
+    assert captured["mode"] == "new"
+    assert r.json()["paths_count"] == 2   # /B/y and /C/z; /A/x has only a twin FLAC
+
+
+def test_sync_new_is_idle_when_only_twin_flacs_are_unsynced(
+    client, db_path, conf_path, monkeypatch,
+):
+    with open(conf_path, "w") as fh:
+        fh.write("MUSIC_PREFER_AAC=true\n")
+    con = sqlite3.connect(db_path)
+    con.executemany(
+        "INSERT INTO music_files (path, artist, album, size_bytes, synced) VALUES (?,?,?,?,?)",
+        [("/A/x/t.m4a", "A", "x", 100, 1), ("/A/x/t.flac", "A", "x", 100, 0)],
+    )
+    con.commit()
+    con.close()
+    captured = _spy_start_sync(monkeypatch)
+
+    r = client.post("/api/music/sync/new")
+    assert r.status_code == 200
+    assert r.json()["status"] == "idle"
+    assert captured == {}
 
 
 def test_sync_new_offers_every_unsynced_album_when_off(client, db_path, conf_path, monkeypatch):
@@ -288,4 +310,5 @@ def test_sync_new_offers_every_unsynced_album_when_off(client, db_path, conf_pat
 
     r = client.post("/api/music/sync/new")
     assert r.status_code == 200
-    assert captured["paths"] == ["/A/x"]
+    assert captured["mode"] == "new"
+    assert r.json()["paths_count"] == 1

@@ -70,6 +70,14 @@ export function DashcamViewer({ event }: DashcamViewerProps) {
 
   const showCameraSelector = layout === 'single' || layout === 'side-by-side';
 
+  if (event?.encrypted) {
+    return (
+      <div class="dashcam-main" ref={containerRef}>
+        <EncryptedEvent event={event} />
+      </div>
+    );
+  }
+
   return (
     <div class="dashcam-main" ref={containerRef}>
       {/* Layout selector bar */}
@@ -118,6 +126,32 @@ export function DashcamViewer({ event }: DashcamViewerProps) {
           />
         </>
       )}
+    </div>
+  );
+}
+
+// The car encrypted these clips, so a browser <video> can't decode them. Offer the
+// files themselves: dashcam.tesla.com decrypts them locally for the car's account.
+function EncryptedEvent({ event }: { event: DashcamEventDetail }) {
+  return (
+    <div class="dashcam-encrypted">
+      <h2>Encrypted clip</h2>
+      <p>
+        The car recorded this event with dashcam encryption on, so it can't play here.
+        It is archived on the NAS. To watch it, download the files and open them at{' '}
+        <a href="https://dashcam.tesla.com" target="_blank" rel="noopener noreferrer">dashcam.tesla.com</a>
+        {' '}signed in to the car's Tesla account, or play it in the car's Dashcam app.
+      </p>
+      <p>To stop encrypting new clips: in the car, Controls &gt; Safety &gt; Encrypt Dashcam Recordings.</p>
+      <ul class="dashcam-encrypted-files">
+        {event.clips.flatMap(clip =>
+          Object.entries(clip.cameras).map(([camera, url]) => (
+            <li key={url}>
+              <a href={url} download>{clip.timestamp} {CAMERA_LABELS[camera as CameraAngle] ?? camera}</a>
+            </li>
+          )),
+        )}
+      </ul>
     </div>
   );
 }

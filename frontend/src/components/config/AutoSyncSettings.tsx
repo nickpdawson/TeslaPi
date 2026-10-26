@@ -7,6 +7,7 @@ import { FormField } from '../common/FormField';
 interface AutoSyncStatus {
   enabled: boolean;
   check_interval: number;
+  music_enabled: boolean;
   running: boolean;
   last_check_at: string | null;
   last_action: string | null;
@@ -35,7 +36,7 @@ export function AutoSyncSettings() {
     load();
   }, [load]);
 
-  async function updateConfig(patch: { enabled?: boolean; check_interval?: number }) {
+  async function updateConfig(patch: { enabled?: boolean; check_interval?: number; music_enabled?: boolean }) {
     setSaving(true);
     try {
       const s = await put<AutoSyncStatus>('/auto-sync/config', patch);
@@ -73,8 +74,8 @@ export function AutoSyncSettings() {
   return (
     <div class="settings-section">
       <p class="text-sm text-secondary" style={{ marginBottom: 'var(--space-4)' }}>
-        When enabled, TeslaPi periodically archives new dashcam clips to your network share
-        while the archive server is reachable. Your choice is saved and survives a reboot.
+        When enabled, TeslaPi archives new dashcam clips to your network share whenever the
+        archive server is reachable. Your choice is saved and survives a reboot.
       </p>
 
       <div style={{
@@ -90,6 +91,26 @@ export function AutoSyncSettings() {
           disabled={saving}
         />
       </div>
+
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginBottom: 'var(--space-2)',
+      }}>
+        <span class="text-sm">Copy new music after archiving</span>
+        <Toggle
+          checked={status.music_enabled}
+          onChange={(v) => updateConfig({ music_enabled: v })}
+          disabled={saving || !status.enabled}
+        />
+      </div>
+      <p class="text-sm text-secondary" style={{ marginBottom: 'var(--space-4)' }}>
+        Copies library tracks that aren't on the car yet, and picks up a sync that was cut
+        short when the car drove off. The car's USB drives, including the dashcam, are
+        offline while music copies. If the car leaves mid-sync, they come back within about
+        four minutes and the sync resumes the next time the car is home.
+      </p>
 
       <FormField
         label="Check interval (seconds)"

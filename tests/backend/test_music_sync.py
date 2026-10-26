@@ -36,21 +36,84 @@ def _spy_start_sync(monkeypatch):
     return captured
 
 
-def test_sync_new_selects_only_unsynced_albums(client, db_path, monkeypatch):
-    # iter 6b/6e: "Sync New" watermark is the `synced` flag. Only albums with an
-    # unsynced file should be handed to start_sync — verified via the spy, so this
-    # test covers exactly the selection query and nothing more (no live sync).
+def test_sync_new_starts_a_new_mode_job(client, db_path, monkeypatch):
+    # "Sync New" hands start_sync mode="new"; the job itself selects exactly the
+    # unsynced files (see test_select_new_mode_is_only_unsynced_files).
     _seed_music(db_path, [
         ("/A/x/1.mp3", "A", "x", 0),
         ("/A/x/2.mp3", "A", "x", 0),
-        ("/B/y/1.mp3", "B", "y", 1),   # fully synced -> not offered
+        ("/B/y/1.mp3", "B", "y", 1),
         ("/C/z/1.mp3", "C", "z", 0),
     ])
     captured = _spy_start_sync(monkeypatch)
     r = client.post("/api/music/sync/new")
     assert r.status_code == 200
-    assert set(captured["paths"]) == {"/A/x", "/C/z"}
-    assert captured["mode"] == "selective"
+    assert captured["mode"] == "new"
+    assert captured["paths"] == []
+    assert r.json()["paths_count"] == 2
+
+
+async def _select(db_path, paths, mode):
+    async with music_sync._connect(db_path) as db:
+        return await music_sync._select_index_files(db, paths, mode)
+
+
+def test_select_new_mode_is_only_unsynced_files(db_path, client):
+    import asyncio
+    _seed_music(db_path, [
+        ("/A/x/1.mp3", "A", "x", 0),
+        ("/A/x/2.mp3", "A", "x", 1),
+        ("/C/z/1.mp3", "C", "z", 0),
+    ])
+    got = asyncio.run(_select(db_path, [], "new"))
+    assert [p for p, _ in got] == ["/A/x/1.mp3", "/C/z/1.mp3"]
+
+
+def test_select_album_does_not_pull_in_prefix_siblings(db_path, client):
+    # The bug behind Sync New's 1.05 TB estimate for a 471 GB library: "/A/Album"
+    # matched "/A/Album (Deluxe)/..." too, and an empty album ("/Art/") matched every
+    # artist whose name starts with "Art".
+    import asyncio
+    _seed_music(db_path, [
+        ("/A/Album/1.mp3", "A", "Album", 0),
+        ("/A/Album (Deluxe)/1.mp3", "A", "Album (Deluxe)", 0),
+        ("/Art/1.mp3", "Art", "", 0),
+        ("/Art Garfunkel/x/1.mp3", "Art Garfunkel", "x", 0),
+    ])
+    assert [p for p, _ in asyncio.run(_select(db_path, ["/A/Album"], "selective"))] == [
+        "/A/Album/1.mp3",
+    ]
+    assert [p for p, _ in asyncio.run(_select(db_path, ["/Art/"], "selective"))] == [
+        "/Art/1.mp3",
+    ]
+
+
+def test_select_lists_each_file_once_when_selections_overlap(db_path, client):
+    import asyncio
+    _seed_music(db_path, [
+        ("/A/x/1.mp3", "A", "x", 0),
+        ("/A/y/1.mp3", "A", "y", 0),
+    ])
+    got = asyncio.run(_select(db_path, ["/A", "/A/x", "/A/x/1.mp3"], "selective"))
+    assert [p for p, _ in got] == ["/A/x/1.mp3", "/A/y/1.mp3"]
+    assert sum(size for _, size in got) == 200
+
+
+def test_select_treats_like_wildcards_literally(db_path, client):
+    # Album names contain "_" (share-safe ":" replacement) and sometimes "%".
+    import asyncio
+    _seed_music(db_path, [
+        ("/A/Vol_ 1/1.mp3", "A", "Vol_ 1", 0),
+        ("/A/VolX 1/1.mp3", "A", "VolX 1", 0),
+        ("/A/100%/1.mp3", "A", "100%", 0),
+        ("/A/100% Hits/1.mp3", "A", "100% Hits", 0),
+    ])
+    assert [p for p, _ in asyncio.run(_select(db_path, ["/A/Vol_ 1"], "selective"))] == [
+        "/A/Vol_ 1/1.mp3",
+    ]
+    assert [p for p, _ in asyncio.run(_select(db_path, ["/A/100%"], "selective"))] == [
+        "/A/100%/1.mp3",
+    ]
 
 
 def test_sync_new_reports_nothing_when_all_synced(client, db_path, monkeypatch):

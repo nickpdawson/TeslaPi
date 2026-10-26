@@ -27,7 +27,22 @@ _active_archive: dict = {
 CAM_IMAGE = "/backingfiles/cam_disk.bin"
 CAM_MOUNT = "/mnt/cam"
 ARCHIVE_MOUNT = "/mnt/archive"
-ARCHIVE_DIRS = ("SavedClips", "SentryClips")
+# Tesla firmware from mid-2026 encrypts clips and writes them under
+# TeslaCam/EncryptedClips/<type>/ instead of TeslaCam/<type>/; the plain folders then
+# hold only a README. Archive both trees. Encrypted clips keep their EncryptedClips/
+# prefix as the event_type, so they land in a separate tree on the share and can't be
+# mistaken for playable mp4s.
+ENCRYPTED_PREFIX = "EncryptedClips/"
+ARCHIVE_DIRS = (
+    "SavedClips",
+    "SentryClips",
+    ENCRYPTED_PREFIX + "SavedClips",
+    ENCRYPTED_PREFIX + "SentryClips",
+)
+
+
+def is_encrypted_type(event_type: str) -> bool:
+    return event_type.startswith(ENCRYPTED_PREFIX)
 
 
 def _clip_src_path(event_type: str, event_dir: str, clip_file: str) -> str:
@@ -391,10 +406,18 @@ async def _run_archive_dev(job_id: int, db_path: str) -> None:
 async def _discover_unarchived(db_path: str) -> list[dict]:
     """Scan cam dirs and check DB for already archived clips.
 
-    Only looks at SavedClips/ and SentryClips/ (NOT RecentClips).
+    Looks at SavedClips/ and SentryClips/, plain and encrypted (NOT RecentClips).
     Returns list of dicts with: event_type, event_dir, clip_file, size_bytes.
     """
     unarchived = []
+
+    # One query for everything already archived, instead of a connection per file:
+    # with 23k+ archived clips the per-file lookups held the DB for most of a run.
+    async with database.connect(db_path) as db:
+        async with db.execute(
+            "SELECT event_type, event_dir, clip_file FROM dashcam_archived_clips"
+        ) as cursor:
+            archived = {tuple(row) async for row in cursor}
 
     for event_type in ARCHIVE_DIRS:
         base = os.path.join(CAM_MOUNT, "TeslaCam", event_type)
@@ -410,18 +433,8 @@ async def _discover_unarchived(db_path: str) -> list[dict]:
                 clip_path = os.path.join(event_path, clip_file)
                 if not os.path.isfile(clip_path):
                     continue
-
-                # Check if already archived
-                async with database.connect(db_path) as db:
-                    db.row_factory = aiosqlite.Row
-                    await db.execute("PRAGMA journal_mode=WAL")
-                    async with db.execute(
-                        """SELECT id FROM dashcam_archived_clips
-                           WHERE event_type = ? AND event_dir = ? AND clip_file = ?""",
-                        (event_type, event_dir, clip_file),
-                    ) as cursor:
-                        if await cursor.fetchone():
-                            continue
+                if (event_type, event_dir, clip_file) in archived:
+                    continue
 
                 try:
                     size = os.path.getsize(clip_path)

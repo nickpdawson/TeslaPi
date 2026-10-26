@@ -101,6 +101,7 @@ class EventResponse(BaseModel):
     timestamp: str
     cameras: list[str]
     archived: bool
+    encrypted: bool = False
 
 
 class EventDetailResponse(BaseModel):
@@ -110,6 +111,7 @@ class EventDetailResponse(BaseModel):
     clips: list[ClipResponse]
     totalDuration: float
     archived: bool
+    encrypted: bool = False
 
 
 # --- Mock data for dev mode ---
@@ -323,23 +325,25 @@ async def _get_event_detail_from_db(event_id: str) -> EventDetailResponse | None
     if len(parts) != 2:
         return None
     display_type, event_dir = parts
-    db_type = (
-        "SentryClips" if display_type == "sentry"
-        else "SavedClips" if display_type == "saved"
-        else display_type
-    )
 
     rows: list[dict] = []
+    db_type = ""
     try:
         async with database.connect(str(settings.database_path)) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA journal_mode=WAL")
-            async with db.execute(
-                "SELECT clip_file FROM dashcam_archived_clips "
-                "WHERE event_dir = ? AND event_type = ? ORDER BY clip_file",
-                (event_dir, db_type),
-            ) as cursor:
-                rows = [dict(r) async for r in cursor]
+            # The same event id covers the plain and the encrypted folder; an event
+            # is only ever written to one of them.
+            for candidate in _db_types_for(display_type):
+                async with db.execute(
+                    "SELECT clip_file FROM dashcam_archived_clips "
+                    "WHERE event_dir = ? AND event_type = ? ORDER BY clip_file",
+                    (event_dir, candidate),
+                ) as cursor:
+                    rows = [dict(r) async for r in cursor]
+                if rows:
+                    db_type = candidate
+                    break
     except Exception as exc:
         logger.error("Failed to read event detail from DB: %s", exc)
         return None
@@ -376,7 +380,16 @@ async def _get_event_detail_from_db(event_id: str) -> EventDetailResponse | None
         clips=clips,
         totalDuration=60.0 * len(clips),
         archived=True,
+        encrypted=dashcam_archive.is_encrypted_type(db_type),
     )
+
+
+def _db_types_for(display_type: str) -> list[str]:
+    """DB event_type values behind a frontend type ("sentry" -> plain + encrypted)."""
+    base = {"sentry": "SentryClips", "saved": "SavedClips"}.get(display_type)
+    if base is None:
+        return [display_type]
+    return [base, dashcam_archive.ENCRYPTED_PREFIX + base]
 
 
 # --- Routes ---
@@ -414,10 +427,9 @@ async def list_events(type: str | None = None) -> list[EventResponse]:
                        FROM dashcam_archived_clips"""
             params: list = []
             if type:
-                # Map frontend types to DB types
-                db_type = "SentryClips" if type == "sentry" else "SavedClips" if type == "saved" else type
-                query += " WHERE event_type = ?"
-                params.append(db_type)
+                db_types = _db_types_for(type)
+                query += f" WHERE event_type IN ({','.join('?' * len(db_types))})"
+                params.extend(db_types)
             query += " GROUP BY event_type, event_dir ORDER BY event_dir DESC LIMIT 50"
 
             async with db.execute(query, params) as cursor:
@@ -447,6 +459,7 @@ async def list_events(type: str | None = None) -> list[EventResponse]:
                         timestamp=timestamp,
                         cameras=sorted(cameras),
                         archived=True,
+                        encrypted=dashcam_archive.is_encrypted_type(event_type),
                     ))
     except Exception as exc:
         logger.error("Failed to read dashcam events from DB: %s", exc)

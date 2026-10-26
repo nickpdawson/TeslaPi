@@ -31,6 +31,8 @@ export interface DashcamEvent {
   cameras: string[]; // available angles
   thumbnailUrl?: string;
   archived: boolean;
+  /** Recorded with dashcam encryption on; the browser can't play these. */
+  encrypted?: boolean;
 }
 
 export interface ArchiveStatus {
@@ -165,6 +167,7 @@ export interface DashcamEventDetail {
   clips: DashcamClip[];
   totalDuration: number;
   archived: boolean;
+  encrypted?: boolean;
 }
 
 export type CameraAngle = 'front' | 'left_repeater' | 'right_repeater' | 'left_pillar' | 'right_pillar' | 'back';
