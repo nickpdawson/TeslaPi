@@ -29,3 +29,133 @@ def test_gadget_toggle_uses_installed_scripts():
     # and they agree with the sync path (unified gadget implementation)
     assert gadget.GADGET_ENABLE == music_sync.GADGET_ENABLE
     assert gadget.GADGET_DISABLE == music_sync.GADGET_DISABLE
+
+
+def test_should_unmount_idle_never_while_indexing():
+    # The idle timer used to unmount /mnt/music_share ~5 min into a re-index,
+    # which stopped the live index at artist ~350.
+    from backend.routers.music import _should_unmount_idle, MOUNT_IDLE_TIMEOUT
+
+    over = MOUNT_IDLE_TIMEOUT + 1
+    assert _should_unmount_idle(over, sync_active=False, indexing_active=True) is False
+    assert _should_unmount_idle(over, sync_active=True, indexing_active=True) is False
+    assert _should_unmount_idle(MOUNT_IDLE_TIMEOUT - 1, False, indexing_active=True) is False
+    assert _should_unmount_idle(over, False, indexing_active=False) is True
+
+
+def _fake_sleep_factory(on_tick):
+    calls = {"n": 0}
+
+    async def fake_sleep(_seconds):
+        calls["n"] += 1
+        on_tick(calls["n"])
+        if calls["n"] > 20:
+            raise AssertionError("scheduler never finished")
+
+    return fake_sleep, calls
+
+
+def test_schedule_unmount_defers_while_indexing(monkeypatch):
+    import asyncio
+    from backend.routers import music
+    from backend.services import music_index, share_browser
+
+    status = {"active": True}
+    unmounted = []
+
+    def on_tick(n):
+        if n == 3:
+            status["active"] = False  # indexing finishes on the 3rd poll
+            music._last_mount_access = 0  # and the share has been idle a long time
+
+    fake_sleep, calls = _fake_sleep_factory(on_tick)
+    monkeypatch.setattr(music.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(music_index, "get_indexing_status", lambda: dict(status))
+    monkeypatch.setattr(music.music_sync, "_active_sync", {"job_id": None})
+
+    async def is_mounted(_mp):
+        return True
+
+    async def unmount(mp):
+        unmounted.append((calls["n"], mp))
+
+    monkeypatch.setattr(share_browser, "is_mounted", is_mounted)
+    monkeypatch.setattr(share_browser, "unmount_share", unmount)
+    music._last_mount_access = 0  # idle far past the timeout from the start
+
+    asyncio.run(music._schedule_unmount())
+
+    # never unmounted during ticks 1-2 (indexing), unmounted once it was idle
+    assert unmounted == [(3, music.MUSIC_SHARE_MOUNT)]
+
+
+def test_schedule_unmount_bumps_idle_window_while_indexing(monkeypatch):
+    import asyncio
+    import time
+    from backend.routers import music
+    from backend.services import music_index, share_browser
+
+    seen = []
+
+    def on_tick(n):
+        if n == 2:
+            seen.append(music._last_mount_access)
+            raise asyncio.CancelledError
+
+    fake_sleep, _ = _fake_sleep_factory(on_tick)
+    monkeypatch.setattr(music.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(music_index, "get_indexing_status", lambda: {"active": True})
+    monkeypatch.setattr(music.music_sync, "_active_sync", {"job_id": None})
+
+    async def unmount(_mp):
+        raise AssertionError("must not unmount while indexing")
+
+    monkeypatch.setattr(share_browser, "unmount_share", unmount)
+    music._last_mount_access = 0
+    before = time.time()
+    try:
+        asyncio.run(music._schedule_unmount())
+    except asyncio.CancelledError:
+        pass
+    assert seen and seen[0] >= before
+
+
+def test_run_index_logs_failure_and_refreshes_access(monkeypatch, caplog):
+    import asyncio
+    import time
+    from backend.routers import music
+    from backend.services import music_index
+
+    async def boom(_mp, _db):
+        await asyncio.sleep(0)
+        raise RuntimeError("share root unreadable")
+
+    monkeypatch.setattr(music_index, "index_library", boom)
+    music._last_mount_access = 0
+    before = time.time()
+    with caplog.at_level("ERROR"):
+        asyncio.run(music._run_index("/mnt/music_share"))  # must not raise
+    assert "Music index failed" in caplog.text
+    assert music._last_mount_access >= before
+
+
+def test_run_index_keeps_mount_fresh_during_index(monkeypatch):
+    import asyncio
+    import time
+    from backend.routers import music
+    from backend.services import music_index
+
+    observed = []
+
+    async def slow_index(_mp, _db):
+        music._last_mount_access = 0  # pretend the share went idle long ago
+        await asyncio.sleep(0)       # let the keepalive run
+        await asyncio.sleep(0)
+        observed.append(music._last_mount_access)
+        return {"complete": True}
+
+    monkeypatch.setattr(music_index, "index_library", slow_index)
+    monkeypatch.setattr(music, "UNMOUNT_POLL_SECONDS", 0)
+    before = time.time()
+    asyncio.run(music._run_index("/mnt/music_share"))
+    assert observed and observed[0] >= before

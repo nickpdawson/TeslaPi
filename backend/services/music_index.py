@@ -1,8 +1,10 @@
 """Music library FTS5 indexer — walks a mounted share and indexes into SQLite."""
 
+import asyncio
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiosqlite
@@ -13,15 +15,37 @@ from backend.services.share_browser import AUDIO_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
+# app_settings keys written by every index run.
+SETTING_INDEX_COMPLETE = "music_index_complete"
+SETTING_INDEX_LAST_COMPLETED = "music_index_last_completed_at"
+
+# Commit the walk to SQLite every this many artists or pending writes, so an
+# interrupted walk keeps everything reached so far.
+CHECKPOINT_ARTISTS = 10
+CHECKPOINT_WRITES = 500
+
+# Max depth below the mount root (artist/album/disc).
+MAX_WALK_DEPTH = 3
+
+
+def _fresh_state() -> dict:
+    return {
+        "active": True,
+        "total_files": 0,
+        "indexed_files": 0,
+        "started_at": time.time(),
+        "completed_at": None,
+        "error": None,
+        "walked_artists": 0,
+        "total_artists": 0,
+        "skipped_artists": 0,
+        "stat_errors": 0,
+        "complete": None,
+    }
+
+
 # Indexing state (module-level for status polling)
-_indexing_state: dict = {
-    "active": False,
-    "total_files": 0,
-    "indexed_files": 0,
-    "started_at": None,
-    "completed_at": None,
-    "error": None,
-}
+_indexing_state: dict = {**_fresh_state(), "active": False, "started_at": None}
 
 
 def get_indexing_status() -> dict:
@@ -44,208 +68,294 @@ def try_claim_indexing() -> bool:
     return True
 
 
+async def _set_setting(db: aiosqlite.Connection, key: str, value: str) -> None:
+    """Upsert into app_settings on an open connection (honours a custom db_path)."""
+    await db.execute(
+        "INSERT INTO app_settings (key, value, updated_at) "
+        "VALUES (?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+        "updated_at = CURRENT_TIMESTAMP",
+        (key, value),
+    )
+
+
+async def _record_incomplete(db_path: str) -> None:
+    """Best-effort: mark the index incomplete after a failed run."""
+    try:
+        async with database.connect(db_path) as db:
+            await _set_setting(db, SETTING_INDEX_COMPLETE, "false")
+            await db.commit()
+    except Exception as exc:  # the original failure matters more than this one
+        logger.warning("Could not record music_index_complete=false: %s", exc)
+
+
+def _list_artists(mountpoint: str) -> list[str]:
+    """Top-level artist directory names, sorted. Raises RuntimeError if unreadable.
+
+    An unreadable root must never look like an empty share: an empty result would
+    let stale pruning wipe the whole index.
+    """
+    try:
+        with os.scandir(mountpoint) as it:
+            entries = list(it)
+    except OSError as exc:
+        raise RuntimeError(f"Music share root {mountpoint} is unreadable: {exc}") from exc
+
+    names = []
+    for e in entries:
+        if e.name.startswith("."):
+            continue
+        try:
+            if e.is_dir():
+                names.append(e.name)
+        except OSError as exc:
+            raise RuntimeError(f"Music share root {mountpoint} is unreadable: {exc}") from exc
+    return sorted(names, key=str.lower)
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _walk_artist(mountpoint: str, artist_name: str) -> tuple[list[dict], int]:
+    """Walk one artist directory. Returns (files, stat_error_count).
+
+    Raises OSError if any directory under the artist can't be listed. os.walk
+    swallows those errors by default, which would make a half-read artist look
+    complete and let pruning delete the unread part.
+
+    Files whose stat() fails are left out rather than recorded as size 0 / mtime 0.
+    """
+    mount_path = Path(mountpoint)
+    artist_path = os.path.join(mountpoint, artist_name)
+    files: list[dict] = []
+    stat_errors = 0
+
+    for root, dirs, filenames in os.walk(artist_path, onerror=_raise_walk_error):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+
+        rel_root = os.path.relpath(root, mountpoint)
+        if rel_root.count(os.sep) > MAX_WALK_DEPTH:
+            dirs.clear()
+            continue
+
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            if Path(fname).suffix.lower() not in AUDIO_EXTENSIONS:
+                continue
+
+            full = Path(root) / fname
+            try:
+                st = full.stat()
+            except OSError as exc:
+                logger.warning("stat failed for %s: %s", full, exc)
+                stat_errors += 1
+                continue
+
+            parts = full.relative_to(mount_path).parts
+            files.append({
+                "path": "/" + "/".join(parts),
+                "artist": parts[0] if len(parts) >= 2 else "Unknown",
+                "album": parts[1] if len(parts) >= 3 else "",
+                "filename": fname,
+                "size_bytes": st.st_size,
+                "modified_at": st.st_mtime,
+            })
+
+    return files, stat_errors
+
+
 async def index_library(mountpoint: str, db_path: str) -> dict:
     """Walk the mount and index artist/album/track into the database.
 
     Expected structure: /{Artist}/{Album}/{track.ext} or /{Artist}/{track.ext}
 
+    The walk goes artist by artist (breadth-first over artists: os.walk's
+    depth-first order over WAN CIFS never reached most of the library) and writes
+    each artist's files to SQLite as it goes. Stale rows are pruned only after a
+    walk that read every artist and every file; anything less leaves existing rows
+    alone and records music_index_complete=false.
+
     Returns stats dict with counts.
     """
     global _indexing_state
-    _indexing_state = {
-        "active": True,
-        "total_files": 0,
-        "indexed_files": 0,
-        "started_at": time.time(),
-        "completed_at": None,
-        "error": None,
-    }
-
-    if settings.dev_mode:
-        return await _index_mock(db_path)
+    _indexing_state = _fresh_state()
+    state = _indexing_state
 
     try:
-        # Phase 1: Walk and collect file list
-        # Run in thread pool to avoid blocking the uvicorn event loop
-        import asyncio
-
-        def _walk_share(mountpoint: str) -> list[dict]:
-            """Breadth-first walk — ensures all artists are reached.
-
-            Standard os.walk goes depth-first, which on a large CIFS share
-            over WAN means it spends all its time in the first few artist
-            dirs and never reaches the rest. This scans artist dirs first
-            (breadth), then walks each artist's albums.
-            """
-            result = []
-            mount_path = Path(mountpoint)
-
-            # Phase 1: List all top-level artist directories
-            try:
-                top_entries = sorted(os.scandir(mountpoint), key=lambda e: e.name.lower())
-            except OSError as exc:
-                logger.error("Failed to list mount root: %s", exc)
-                return result
-
-            artist_dirs = [e for e in top_entries if e.is_dir() and not e.name.startswith(".")]
-            total_artists = len(artist_dirs)
-            logger.info("Found %d top-level artist directories", total_artists)
-            _indexing_state["total_files"] = total_artists
-
-            # Phase 2: Walk each artist directory
-            walked = 0
-            skipped = 0
-            for artist_idx, artist_entry in enumerate(artist_dirs):
-                artist_name = artist_entry.name
-
-                if (artist_idx + 1) % 50 == 0:
-                    _indexing_state["indexed_files"] = artist_idx + 1
-                    _indexing_state["total_files"] = total_artists
-                    logger.info("Indexing artist %d/%d: %s (%d files, %d walked, %d skipped)",
-                                artist_idx + 1, total_artists, artist_name,
-                                len(result), walked, skipped)
-
-                try:
-                    # Walk this artist's tree (limited depth)
-                    artist_path = os.path.join(mountpoint, artist_name)
-                    for root, dirs, filenames in os.walk(artist_path):
-                        dirs[:] = [d for d in dirs if not d.startswith(".")]
-
-                        # Limit depth to 3 levels (artist/album/disc)
-                        rel_root = os.path.relpath(root, mountpoint)
-                        depth = rel_root.count(os.sep)
-                        if depth > 3:
-                            dirs.clear()
-                            continue
-
-                        for fname in filenames:
-                            if fname.startswith("."):
-                                continue
-                            ext = Path(fname).suffix.lower()
-                            if ext not in AUDIO_EXTENSIONS:
-                                continue
-
-                            full = Path(root) / fname
-                            rel = full.relative_to(mount_path)
-                            parts = rel.parts
-
-                            artist = parts[0] if len(parts) >= 2 else "Unknown"
-                            album = parts[1] if len(parts) >= 3 else ""
-
-                            try:
-                                st = full.stat()
-                                size = st.st_size
-                                mtime = st.st_mtime
-                            except OSError:
-                                size = 0
-                                mtime = 0
-
-                            result.append({
-                                "path": "/" + str(rel),
-                                "artist": artist,
-                                "album": album,
-                                "filename": fname,
-                                "size_bytes": size,
-                                "modified_at": mtime,
-                            })
-
-                    walked += 1
-
-                except OSError as exc:
-                    logger.warning("Failed to walk artist '%s': %s", artist_name, exc)
-                    skipped += 1
-                    continue
-
-            logger.info("Walk complete: %d walked, %d skipped, %d files found",
-                        walked, skipped, len(result))
-            _indexing_state["indexed_files"] = total_artists
-            return result
-
-        logger.info("Starting library walk (in thread pool to avoid blocking API)...")
-        loop = asyncio.get_event_loop()
-        files = await loop.run_in_executor(None, _walk_share, mountpoint)
-
-        _indexing_state["total_files"] = len(files)
-        logger.info("Found %d audio files to index", len(files))
-
-        # Phase 2: Insert into database incrementally
-        async with database.connect(db_path) as db:
-            db.row_factory = aiosqlite.Row
-            await db.execute("PRAGMA journal_mode=WAL")
-
-            # Get existing paths for incremental updates
-            existing = {}
-            async with db.execute("SELECT path, modified_at FROM music_files") as cursor:
-                async for row in cursor:
-                    existing[row["path"]] = row["modified_at"]
-
-            inserted = 0
-            updated = 0
-            batch_size = 500
-
-            for i in range(0, len(files), batch_size):
-                batch = files[i : i + batch_size]
-                for f in batch:
-                    if f["path"] not in existing:
-                        await db.execute(
-                            """INSERT INTO music_files
-                               (path, artist, album, filename, size_bytes, modified_at)
-                               VALUES (?, ?, ?, ?, ?, ?)""",
-                            (f["path"], f["artist"], f["album"],
-                             f["filename"], f["size_bytes"], f["modified_at"]),
-                        )
-                        inserted += 1
-                    elif existing[f["path"]] != f["modified_at"]:
-                        # The file changed on the share — reset synced so "Sync New"
-                        # (which selects synced=0) re-copies the updated version.
-                        await db.execute(
-                            """UPDATE music_files
-                               SET artist=?, album=?, filename=?, size_bytes=?, modified_at=?,
-                                   synced=0, indexed_at=CURRENT_TIMESTAMP
-                               WHERE path=?""",
-                            (f["artist"], f["album"], f["filename"],
-                             f["size_bytes"], f["modified_at"], f["path"]),
-                        )
-                        updated += 1
-
-                await db.commit()
-                _indexing_state["indexed_files"] = min(i + batch_size, len(files))
-
-            # Remove files no longer on disk
-            current_paths = {f["path"] for f in files}
-            stale = set(existing.keys()) - current_paths
-            if stale:
-                for path in stale:
-                    await db.execute("DELETE FROM music_files WHERE path = ?", (path,))
-                await db.commit()
-                logger.info("Removed %d stale entries", len(stale))
-
-        stats = {
-            "total_files": len(files),
-            "inserted": inserted,
-            "updated": updated,
-            "removed": len(stale) if stale else 0,
-        }
-        logger.info("Indexing complete: %s", stats)
-
-        _indexing_state["active"] = False
-        _indexing_state["completed_at"] = time.time()
-        _indexing_state["indexed_files"] = len(files)
-        return stats
-
+        if settings.dev_mode:
+            return await _index_mock(db_path)
+        return await _index_share(mountpoint, db_path, state)
+    except asyncio.CancelledError:
+        state["error"] = "Indexing cancelled"
+        state["complete"] = False
+        raise
     except Exception as exc:
         logger.error("Indexing failed: %s", exc)
-        _indexing_state["active"] = False
-        _indexing_state["error"] = str(exc)
+        state["error"] = str(exc)
+        state["complete"] = False
+        await _record_incomplete(db_path)
         raise
+    finally:
+        state["active"] = False
+
+
+async def _index_share(mountpoint: str, db_path: str, state: dict) -> dict:
+    logger.info("Starting library walk of %s", mountpoint)
+    artists = await asyncio.to_thread(_list_artists, mountpoint)
+    state["total_artists"] = len(artists)
+    logger.info("Found %d top-level artist directories", len(artists))
+
+    async with database.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+
+        existing: dict[str, tuple] = {}
+        async with db.execute("SELECT path, modified_at, size_bytes FROM music_files") as cursor:
+            async for row in cursor:
+                existing[row["path"]] = (row["modified_at"], row["size_bytes"])
+
+        if not artists and existing:
+            # An empty root with a populated index is far more likely a dead or
+            # half-mounted share than a deleted library. Refuse to prune.
+            raise RuntimeError(
+                f"Music share root {mountpoint} has no artist directories but the index "
+                f"has {len(existing)} tracks; refusing to treat the library as empty"
+            )
+
+        seen: set[str] = set()
+        inserted = 0
+        updated = 0
+        pending = 0
+
+        for idx, artist in enumerate(artists):
+            try:
+                files, stat_errors = await asyncio.to_thread(_walk_artist, mountpoint, artist)
+            except OSError as exc:
+                logger.warning("Failed to walk artist '%s': %s", artist, exc)
+                state["skipped_artists"] += 1
+                files, stat_errors = [], 0
+            else:
+                state["walked_artists"] += 1
+            state["stat_errors"] += stat_errors
+
+            for f in files:
+                seen.add(f["path"])
+                prev = existing.get(f["path"])
+                if prev is None:
+                    await db.execute(
+                        """INSERT INTO music_files
+                           (path, artist, album, filename, size_bytes, modified_at)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (f["path"], f["artist"], f["album"],
+                         f["filename"], f["size_bytes"], f["modified_at"]),
+                    )
+                    existing[f["path"]] = (f["modified_at"], f["size_bytes"])
+                    inserted += 1
+                    pending += 1
+                elif prev[0] != f["modified_at"] or prev[1] != f["size_bytes"]:
+                    # The file changed on the share — reset synced so "Sync New"
+                    # (which selects synced=0) re-copies the updated version.
+                    await db.execute(
+                        """UPDATE music_files
+                           SET artist=?, album=?, filename=?, size_bytes=?, modified_at=?,
+                               synced=0, indexed_at=CURRENT_TIMESTAMP
+                           WHERE path=?""",
+                        (f["artist"], f["album"], f["filename"],
+                         f["size_bytes"], f["modified_at"], f["path"]),
+                    )
+                    existing[f["path"]] = (f["modified_at"], f["size_bytes"])
+                    updated += 1
+                    pending += 1
+
+            state["total_files"] = len(seen)
+            state["indexed_files"] = len(seen)
+
+            if pending >= CHECKPOINT_WRITES or (idx + 1) % CHECKPOINT_ARTISTS == 0:
+                await db.commit()
+                pending = 0
+
+            if (idx + 1) % 50 == 0:
+                logger.info(
+                    "Indexed artist %d/%d: %s (%d files, %d skipped artists, %d stat errors)",
+                    idx + 1, len(artists), artist, len(seen),
+                    state["skipped_artists"], state["stat_errors"],
+                )
+
+        await db.commit()
+
+        problems = []
+        if state["skipped_artists"]:
+            problems.append(f"{state['skipped_artists']} artist folders could not be read")
+        if state["stat_errors"]:
+            problems.append(f"{state['stat_errors']} files could not be stat'ed")
+        if state["walked_artists"] != state["total_artists"]:
+            problems.append(
+                f"walked {state['walked_artists']} of {state['total_artists']} artists"
+            )
+        try:
+            still_there = await asyncio.to_thread(_list_artists, mountpoint)
+            if artists and not still_there:
+                problems.append("share root was empty after the walk (mount lost)")
+        except RuntimeError as exc:
+            problems.append(str(exc))
+        if not seen and existing:
+            problems.append("walk found no audio files")
+
+        removed = 0
+        if problems:
+            complete = False
+            error = "Index incomplete, stale entries kept: " + "; ".join(problems)
+            logger.warning(error)
+            await _set_setting(db, SETTING_INDEX_COMPLETE, "false")
+        else:
+            complete = True
+            error = None
+            stale = set(existing) - seen
+            for path in stale:
+                await db.execute("DELETE FROM music_files WHERE path = ?", (path,))
+            removed = len(stale)
+            if removed:
+                logger.info("Removed %d stale entries", removed)
+            await _set_setting(db, SETTING_INDEX_COMPLETE, "true")
+            await _set_setting(
+                db, SETTING_INDEX_LAST_COMPLETED, datetime.now(timezone.utc).isoformat()
+            )
+        await db.commit()
+
+    stats = {
+        "total_files": len(seen),
+        "inserted": inserted,
+        "updated": updated,
+        "removed": removed,
+        "complete": complete,
+        "walked_artists": state["walked_artists"],
+        "total_artists": state["total_artists"],
+        "skipped_artists": state["skipped_artists"],
+        "stat_errors": state["stat_errors"],
+    }
+    logger.info("Indexing finished: %s", stats)
+
+    state["complete"] = complete
+    state["error"] = error
+    state["completed_at"] = time.time()
+    state["total_files"] = len(seen)
+    state["indexed_files"] = len(seen)
+    return stats
+
+
+async def _mark_mock_complete(db: aiosqlite.Connection) -> None:
+    await _set_setting(db, SETTING_INDEX_COMPLETE, "true")
+    await _set_setting(db, SETTING_INDEX_LAST_COMPLETED, datetime.now(timezone.utc).isoformat())
+    await db.commit()
+    _indexing_state["complete"] = True
+    _indexing_state["error"] = None
+    _indexing_state["completed_at"] = time.time()
 
 
 async def _index_mock(db_path: str) -> dict:
     """Populate the database with mock music data (~50,000 tracks)."""
-    import asyncio
     import random
-
-    global _indexing_state
 
     genres = {
         "Rock": [
@@ -356,8 +466,7 @@ async def _index_mock(db_path: str) -> dict:
         async with db.execute("SELECT COUNT(*) FROM music_files") as cursor:
             row = await cursor.fetchone()
             if row and row[0] > 1000:
-                _indexing_state["active"] = False
-                _indexing_state["completed_at"] = time.time()
+                await _mark_mock_complete(db)
                 _indexing_state["indexed_files"] = row[0]
                 return {"total_files": row[0], "inserted": 0, "updated": 0, "removed": 0, "skipped": True}
 
@@ -382,8 +491,8 @@ async def _index_mock(db_path: str) -> dict:
             _indexing_state["indexed_files"] = min(i + batch_size, total_tracks)
             await asyncio.sleep(0.01)  # yield to event loop
 
-    _indexing_state["active"] = False
-    _indexing_state["completed_at"] = time.time()
+        await _mark_mock_complete(db)
+
     return {
         "total_files": total_tracks,
         "inserted": total_tracks,
@@ -589,26 +698,50 @@ async def get_recent(db_path: str, count: int = 50) -> list[dict]:
 
 
 async def get_stats(db_path: str) -> dict:
-    """Library statistics: total artists, albums, tracks, size."""
+    """Library statistics: counts, size, sync split and index freshness."""
+    stats = {
+        "total_artists": 0,
+        "total_albums": 0,
+        "total_tracks": 0,
+        "total_size": 0,
+        "synced_tracks": 0,
+        "unsynced_tracks": 0,
+        "last_indexed_at": None,
+        "index_complete": None,
+    }
     async with database.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
-        await db.execute("PRAGMA journal_mode=WAL")
 
         async with db.execute(
             """SELECT
                  COUNT(DISTINCT artist) as total_artists,
                  COUNT(DISTINCT album) as total_albums,
                  COUNT(*) as total_tracks,
-                 COALESCE(SUM(size_bytes), 0) as total_size
+                 COALESCE(SUM(size_bytes), 0) as total_size,
+                 COALESCE(SUM(CASE WHEN synced THEN 1 ELSE 0 END), 0) as synced_tracks,
+                 MAX(indexed_at) as max_indexed_at
                FROM music_files"""
         ) as cursor:
             row = await cursor.fetchone()
-            if row:
-                return dict(row)
+        max_indexed_at = None
+        if row:
+            for key in ("total_artists", "total_albums", "total_tracks", "total_size", "synced_tracks"):
+                stats[key] = row[key]
+            stats["unsynced_tracks"] = row["total_tracks"] - row["synced_tracks"]
+            max_indexed_at = row["max_indexed_at"]
 
-    return {
-        "total_artists": 0,
-        "total_albums": 0,
-        "total_tracks": 0,
-        "total_size": 0,
-    }
+        app_settings: dict[str, str] = {}
+        try:
+            async with db.execute(
+                "SELECT key, value FROM app_settings WHERE key IN (?, ?)",
+                (SETTING_INDEX_COMPLETE, SETTING_INDEX_LAST_COMPLETED),
+            ) as cursor:
+                async for r in cursor:
+                    app_settings[r["key"]] = r["value"]
+        except aiosqlite.OperationalError:
+            pass  # older DB without app_settings
+
+    stats["last_indexed_at"] = app_settings.get(SETTING_INDEX_LAST_COMPLETED) or max_indexed_at
+    flag = app_settings.get(SETTING_INDEX_COMPLETE)
+    stats["index_complete"] = {"true": True, "false": False}.get(flag)
+    return stats

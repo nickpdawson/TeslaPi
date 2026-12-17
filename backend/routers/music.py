@@ -101,33 +101,73 @@ async def _ensure_music_share_mounted() -> str:
         return MUSIC_SHARE_MOUNT
 
 
-def _should_unmount_idle(elapsed: float, sync_active: bool) -> bool:
+def _should_unmount_idle(elapsed: float, sync_active: bool, indexing_active: bool = False) -> bool:
     """Whether the idle timer should lazy-unmount the music share this cycle.
 
-    A sync uses the SAME mountpoint (music_sync.SHARE_MOUNT == MUSIC_SHARE_MOUNT ==
-    /mnt/music_share), so unmounting while a sync runs would `umount -l` the source out
-    from under rsync mid-transfer. Only unmount once idle AND no sync is active.
+    A sync and the indexer both read the SAME mountpoint (music_sync.SHARE_MOUNT ==
+    MUSIC_SHARE_MOUNT == /mnt/music_share). Unmounting under a sync kills rsync
+    mid-transfer; unmounting under the indexer made every remaining artist fail to
+    list, which is how the index stopped at "C" on the live Pi. Only unmount once
+    idle AND neither is running.
     """
-    return elapsed >= MOUNT_IDLE_TIMEOUT and not sync_active
+    return elapsed >= MOUNT_IDLE_TIMEOUT and not sync_active and not indexing_active
+
+
+UNMOUNT_POLL_SECONDS = 30
 
 
 async def _schedule_unmount() -> None:
     """Unmount the music share after idle timeout."""
     global _last_mount_access
     while True:
-        await asyncio.sleep(30)  # Check every 30s
+        await asyncio.sleep(UNMOUNT_POLL_SECONDS)
         elapsed = time.time() - _last_mount_access
         sync_active = music_sync._active_sync.get("job_id") is not None
-        if sync_active:
-            # Defer while a sync holds the share; keep checking. The sync manages its
-            # own unmount when it finishes.
-            _last_mount_access = time.time()  # push the idle window past the sync
+        indexing_active = bool(music_index.get_indexing_status().get("active", False))
+        if sync_active or indexing_active:
+            # Defer while a sync or index holds the share; keep checking. Push the
+            # idle window past the job so the 5-minute timer starts when it ends.
+            _last_mount_access = time.time()
             continue
-        if _should_unmount_idle(elapsed, sync_active):
+        if _should_unmount_idle(elapsed, sync_active, indexing_active):
             if await share_browser.is_mounted(MUSIC_SHARE_MOUNT):
                 logger.info("Unmounting idle music share after %.0fs", elapsed)
                 await share_browser.unmount_share(MUSIC_SHARE_MOUNT)
             break
+
+
+_index_task: Optional[asyncio.Task] = None
+
+
+async def _run_index(mountpoint: str) -> None:
+    """Run index_library while keeping the share's idle timer fresh.
+
+    Exceptions are logged here: a bare create_task would leave them as an
+    unretrieved task exception that nobody sees.
+    """
+    global _last_mount_access
+
+    async def _keepalive() -> None:
+        global _last_mount_access
+        while True:
+            _last_mount_access = time.time()
+            await asyncio.sleep(UNMOUNT_POLL_SECONDS)
+
+    keeper = asyncio.create_task(_keepalive())
+    try:
+        stats = await music_index.index_library(mountpoint, settings.database_path)
+        if stats.get("complete") is False:
+            logger.warning("Music index finished incomplete: %s", stats)
+        else:
+            logger.info("Music index finished: %s", stats)
+    except asyncio.CancelledError:
+        logger.warning("Music index cancelled")
+        raise
+    except Exception:
+        logger.exception("Music index failed")
+    finally:
+        keeper.cancel()
+        _last_mount_access = time.time()
 
 
 # --- Library endpoints ---
@@ -260,7 +300,8 @@ async def trigger_index() -> dict:
     if not music_index.try_claim_indexing():
         raise HTTPException(status_code=409, detail="Indexing already in progress")
 
-    asyncio.create_task(music_index.index_library(mountpoint, settings.database_path))
+    global _index_task
+    _index_task = asyncio.create_task(_run_index(mountpoint))
     return {"message": "Indexing started", "status": "indexing"}
 
 
