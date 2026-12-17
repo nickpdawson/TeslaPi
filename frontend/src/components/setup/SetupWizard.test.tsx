@@ -3,10 +3,20 @@ import { render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 
 vi.mock('preact-router', () => ({ route: vi.fn() }));
 
-const get = vi.fn();
-const post = vi.fn();
+// Hoisted so the mock answers before appState's import-time checkSetupStatus()
+// runs. Without it that first call fails, and its 500 ms retry lands inside a
+// later test and overwrites setupComplete (teslapi#13).
+const { get, post, SETUP_STATUS } = vi.hoisted(() => {
+  const SETUP_STATUS = { setupComplete: false, hasExistingConfig: false, detectedConfig: null };
+  return {
+    SETUP_STATUS,
+    get: vi.fn((path: string): Promise<unknown> =>
+      Promise.resolve(path === '/setup/status' ? SETUP_STATUS : { log: '' })),
+    post: vi.fn((..._args: unknown[]): Promise<unknown> => Promise.resolve(undefined)),
+  };
+});
 vi.mock('../../api/client', () => ({
-  get: (...args: unknown[]) => get(...args),
+  get: (path: string) => get(path),
   post: (...args: unknown[]) => post(...args),
 }));
 
@@ -20,6 +30,9 @@ const drives = [
 
 function mockGet(progress?: Record<string, unknown>) {
   get.mockImplementation((path: string) => {
+    if (path === '/setup/status') {
+      return Promise.resolve(SETUP_STATUS);
+    }
     if (path === '/setup/detect') {
       return Promise.resolve({ existingConfig: {}, hardware: { drives, wifiInterfaces: [], hostname: 'pi' } });
     }
