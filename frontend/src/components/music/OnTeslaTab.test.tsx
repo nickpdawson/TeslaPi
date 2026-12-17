@@ -62,6 +62,17 @@ describe('OnTeslaTab sync status', () => {
     expect(container.textContent).not.toContain('Sync Status: Idle');
   });
 
+  it('shows an interrupted job card with counts and an Interrupted footer', () => {
+    const { container, getByText } = renderTab(
+      job({ status: 'interrupted', error_message: 'Service restarted during sync' }),
+    );
+    expect(getByText('Sync Interrupted')).toBeTruthy();
+    expect(getByText('Service restarted during sync')).toBeTruthy();
+    expect(container.textContent).toContain('120 of 500 files copied');
+    expect(container.textContent).toContain('Last sync: Interrupted');
+    expect(container.textContent).not.toContain('Sync Status: Idle');
+  });
+
   it('reports a completed job in the footer', () => {
     const { container } = renderTab(job({ status: 'completed' }));
     expect(container.textContent).toContain('Last sync: Complete');

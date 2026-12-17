@@ -13,6 +13,8 @@ interface BrowseItem {
 interface LibraryTabProps {
   syncJob: MusicSyncJob | null;
   syncActive: boolean;
+  // The backend refuses a sync (409) while the library is being indexed.
+  indexingActive?: boolean;
   onCancelSync: () => void;
   onFetchLocalMusic: () => Promise<unknown>;
   onStartSyncPolling?: () => void;
@@ -28,6 +30,7 @@ function formatBytes(bytes: number): string {
 export function LibraryTab({
   syncJob,
   syncActive,
+  indexingActive = false,
   onCancelSync,
   onFetchLocalMusic,
   onStartSyncPolling,
@@ -131,7 +134,7 @@ export function LibraryTab({
   const clearSelection = () => setSelected(new Set());
 
   const handleSyncSelected = async () => {
-    if (selected.size === 0) return;
+    if (selected.size === 0 || indexingActive) return;
     setSyncing(true);
     try {
       // music_files.path is stored with a leading '/', so keep it.
@@ -292,7 +295,8 @@ export function LibraryTab({
           <button
             class="btn btn--primary btn--sm"
             onClick={handleSyncSelected}
-            disabled={syncing}
+            disabled={syncing || indexingActive}
+            title={indexingActive ? 'Sync is paused until library indexing finishes.' : undefined}
           >
             {syncing ? 'Starting...' : 'Sync Selected'}
           </button>

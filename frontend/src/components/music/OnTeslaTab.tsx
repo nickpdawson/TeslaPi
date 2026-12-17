@@ -169,6 +169,8 @@ function lastSyncLabel(job: MusicSyncJob | null): string {
       return `Last sync: Failed${suffix}`;
     case 'cancelled':
       return `Last sync: Cancelled${suffix}, ${counts} copied`;
+    case 'interrupted':
+      return `Last sync: Interrupted${suffix}, ${counts} copied`;
     default:
       return 'Sync Status: Idle';
   }
@@ -215,7 +217,8 @@ export function OnTeslaTab({
   const syncBlocked = syncActive || indexingActive;
   const showSyncCard = syncJob !== null && (
     syncJob.status === 'running' || syncJob.status === 'pending' ||
-    syncJob.status === 'partial' || syncJob.status === 'failed'
+    syncJob.status === 'partial' || syncJob.status === 'failed' ||
+    syncJob.status === 'interrupted'
   );
 
   return (

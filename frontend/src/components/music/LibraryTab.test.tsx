@@ -51,4 +51,22 @@ describe('LibraryTab selective sync', () => {
     await waitFor(() => expect(onStartSyncPolling).toHaveBeenCalledTimes(1));
     expect(onFetchLocalMusic).not.toHaveBeenCalled();
   });
+
+  it('disables Sync Selected while the library is indexing', async () => {
+    const { findByText, getAllByRole, getByText } = render(
+      <LibraryTab
+        syncJob={null}
+        syncActive={false}
+        indexingActive
+        onCancelSync={() => {}}
+        onFetchLocalMusic={async () => null}
+      />,
+    );
+    await findByText('Radiohead');
+    fireEvent.change(getAllByRole('checkbox')[0]);
+    const btn = getByText('Sync Selected').closest('button') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    fireEvent.click(btn);
+    expect(postMock).not.toHaveBeenCalled();
+  });
 });

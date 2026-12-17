@@ -37,26 +37,30 @@ function IndexingBanner({
 
   if (!status.error && status.complete !== false) return null;
 
+  // A walk that got through some artists but not all is incomplete, not failed:
+  // the backend sets both complete=false and an error that already explains it.
+  const walked = status.walked_artists ?? 0;
+  const failed = Boolean(status.error) && (status.complete !== false || walked === 0);
   const skipped = status.skipped_artists ?? 0;
   let detail: string;
   if (status.error) {
     detail = status.error;
-  } else if (status.total_artists) {
-    detail = `Only ${(status.walked_artists ?? 0).toLocaleString()} of ${status.total_artists.toLocaleString()} artists were indexed.`;
   } else {
-    detail = 'The last index run stopped before it finished.';
-  }
-  if (skipped > 0) {
-    detail += ` ${skipped.toLocaleString()} artist${skipped !== 1 ? 's' : ''} skipped.`;
+    detail = status.total_artists
+      ? `Only ${walked.toLocaleString()} of ${status.total_artists.toLocaleString()} artists were indexed.`
+      : 'The last index run stopped before it finished.';
+    if (skipped > 0) {
+      detail += ` ${skipped.toLocaleString()} artist${skipped !== 1 ? 's' : ''} skipped.`;
+    }
   }
 
   return (
     <div
-      class={`music-page__index-warning ${status.error ? 'music-page__index-warning--error' : ''}`}
+      class={`music-page__index-warning ${failed ? 'music-page__index-warning--error' : ''}`}
       role="alert"
     >
       <div class="music-page__index-warning-text">
-        <div class="font-semibold">{status.error ? 'Indexing failed' : 'Library index is incomplete'}</div>
+        <div class="font-semibold">{failed ? 'Indexing failed' : 'Library index is incomplete'}</div>
         <div class="text-sm">{detail} Sync only sees indexed music.</div>
       </div>
       <button class="btn btn--ghost btn--sm" onClick={onRetry} disabled={retryDisabled}>
@@ -207,6 +211,7 @@ export function MusicPage({ path: _path }: { path?: string }) {
           <LibraryTab
             syncJob={syncJob}
             syncActive={syncActive}
+            indexingActive={indexingActive}
             onCancelSync={handleCancelSync}
             onFetchLocalMusic={music.fetchLocalMusic}
             onStartSyncPolling={music.startSyncPolling}

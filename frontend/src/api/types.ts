@@ -217,7 +217,7 @@ export interface MusicLibraryStats {
 
 export interface MusicSyncJob {
   id: number;
-  status: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  status: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted';
   mode: string;
   paths_json: string;
   files_total: number;

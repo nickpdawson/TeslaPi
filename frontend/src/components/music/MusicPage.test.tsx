@@ -67,6 +67,39 @@ describe('MusicPage', () => {
     expect(container.textContent).toContain('3 artists skipped.');
   });
 
+  it('treats a partial walk with an error as incomplete, not failed', async () => {
+    const msg =
+      'Index incomplete, stale entries kept: 1 artist folders could not be read; walked 1988 of 1989 artists';
+    routes['/music/library/index/status'] = {
+      ...idleIndex, complete: false, walked_artists: 1988, total_artists: 1989, skipped_artists: 1, error: msg,
+    };
+    const { findByText, container, queryByText } = render(<MusicPage />);
+    expect(await findByText('Library index is incomplete')).toBeTruthy();
+    expect(queryByText('Indexing failed')).toBeNull();
+    expect(container.querySelector('.music-page__index-warning--error')).toBeNull();
+    expect(container.textContent).toContain(msg);
+    expect(container.textContent).not.toContain('artist skipped.');
+  });
+
+  it('keeps the red failure banner when no artists were walked', async () => {
+    routes['/music/library/index/status'] = {
+      ...idleIndex, complete: false, walked_artists: 0, total_artists: 0, error: 'share not mounted',
+    };
+    const { findByText, container } = render(<MusicPage />);
+    expect(await findByText('Indexing failed')).toBeTruthy();
+    expect(container.querySelector('.music-page__index-warning--error')).not.toBeNull();
+  });
+
+  it('fetches stats once on an idle mount', async () => {
+    const { findByText } = render(<MusicPage />);
+    await findByText('Re-index');
+    await waitFor(() =>
+      expect(getMock.mock.calls.some(([u]) => u === '/music/library/index/status')).toBe(true),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getMock.mock.calls.filter(([u]) => u === '/music/library/stats').length).toBe(1);
+  });
+
   it('shows artist progress while indexing', async () => {
     routes['/music/library/index/status'] = {
       ...idleIndex, active: true, indexed_files: 4000, total_files: 0, walked_artists: 349, total_artists: 1989,

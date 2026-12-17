@@ -43,6 +43,12 @@ export function useMusic() {
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const indexPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Polls await the network; a response landing after unmount must not
+  // schedule another timer that nothing will ever clear.
+  const mountedRef = useRef(true);
+  // MusicPage loads stats itself on mount, so the index poll only refreshes
+  // them when it watches a run finish.
+  const indexWasActiveRef = useRef(false);
 
   // --- Library ---
 
@@ -286,7 +292,8 @@ export function useMusic() {
   const indexLibrary = useCallback(async () => {
     try {
       await post('/music/library/index');
-      // Start polling indexing status
+      // A short run can finish before the first poll; still refresh stats then.
+      indexWasActiveRef.current = true;
       pollIndexingStatus();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to start indexing';
@@ -302,11 +309,13 @@ export function useMusic() {
         indexPollRef.current = null;
       }
       const data = await get<MusicIndexingStatus>('/music/library/index/status');
+      if (!mountedRef.current) return;
       setIndexingStatus(data);
       if (data.active) {
+        indexWasActiveRef.current = true;
         indexPollRef.current = setTimeout(pollIndexingStatus, 1000);
-      } else {
-        // Indexing done — refresh stats
+      } else if (indexWasActiveRef.current) {
+        indexWasActiveRef.current = false;
         fetchStats();
       }
     } catch {
@@ -364,6 +373,7 @@ export function useMusic() {
 
     async function poll() {
       const data = await fetchSyncStatus();
+      if (!mountedRef.current) return;
       if (data && (data.status === 'pending' || data.status === 'running')) {
         sawActive = true;
         syncPollRef.current = setTimeout(poll, SYNC_POLL_MS);
@@ -377,11 +387,17 @@ export function useMusic() {
           addNotification('warning', msg || 'Music sync finished with some files skipped; they will retry on the next sync.');
         } else if (data.status === 'failed') {
           addNotification('error', msg || 'Music sync failed.');
+        } else if (data.status === 'interrupted') {
+          addNotification('warning', msg || 'Music sync was interrupted.');
         }
+        // The music drive is readable again and newly copied tracks change the
+        // unsynced count, so drop the "Sync in progress" placeholder now.
+        fetchLocalMusic();
+        fetchStats();
       }
     }
     poll();
-  }, [fetchSyncStatus]);
+  }, [fetchSyncStatus, fetchLocalMusic, fetchStats]);
 
   const cancelSync = useCallback(async () => {
     try {
@@ -396,7 +412,9 @@ export function useMusic() {
 
   // Cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (debounceRef.current) clearTimeout(debounceRef.current);
       if (syncPollRef.current) clearTimeout(syncPollRef.current);
       if (indexPollRef.current) clearTimeout(indexPollRef.current);
