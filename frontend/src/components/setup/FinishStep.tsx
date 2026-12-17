@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import { route } from 'preact-router';
 import { get } from '../../api/client';
-import type { SetupProvisionProgress } from '../../api/types';
+import type { SetupHardwareStatus, SetupProvisionProgress } from '../../api/types';
 import { ProvisionProgress } from './ProvisionProgress';
 import type { SetupCompleteResult } from './SetupWizard';
 
@@ -99,6 +99,15 @@ export function FinishStep({
   const archiveConfigured = archiveConfig.type !== 'none' && !!archiveConfig.server;
   const isSubmitting = phase === 'saving';
 
+  const hardwareSetupComplete = async () => {
+    try {
+      const hw = await get<SetupHardwareStatus>('/setup/hardware');
+      return hw.setupComplete === true;
+    } catch {
+      return false;
+    }
+  };
+
   const finish = () => {
     onFinished();
     setPhase('complete');
@@ -110,22 +119,32 @@ export function FinishStep({
     setErrorMsg('');
     try {
       const result = await onComplete();
-      let running = !!result?.provisioningStarted;
-      if (!running) {
-        // provisioningStarted is false both when the hardware is already set up and
-        // when a provisioning run was already going. Only the first may finish here.
-        try {
-          const progress = await get<SetupProvisionProgress>('/setup/provision/progress');
-          running = progress.running;
-        } catch {
-          // Can't tell; treat as not running.
-        }
-      }
-      if (running) {
+      if (result?.provisioningStarted) {
         setPhase('provisioning');
-      } else {
-        finish();
+        return;
       }
+      // provisioningStarted is false both when the hardware is already set up and
+      // when a run was already going. Anything we cannot confirm counts as a failure.
+      let progress: SetupProvisionProgress;
+      try {
+        progress = await get<SetupProvisionProgress>('/setup/provision/progress');
+      } catch {
+        handleProvisionError('Could not check provisioning status. Please try again.');
+        return;
+      }
+      if (progress.error) {
+        handleProvisionError(progress.error);
+        return;
+      }
+      if (progress.running) {
+        setPhase('provisioning');
+        return;
+      }
+      if (progress.overallProgress >= 1 || (await hardwareSetupComplete())) {
+        finish();
+        return;
+      }
+      handleProvisionError('Provisioning did not start. Please try again.');
     } catch (err) {
       setErrorStage('save');
       setErrorMsg(err instanceof Error ? err.message : 'Saving the configuration failed.');
@@ -139,8 +158,12 @@ export function FinishStep({
     setPhase('error');
   };
 
-  const go = (href: string) => (e: Event) => {
+  const go = (href: string) => (e: MouseEvent) => {
+    // Let the browser handle new-tab and other modified clicks.
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
+    // preact-router also intercepts anchor clicks; stop it so we route once.
+    e.stopPropagation();
     route(href);
   };
 

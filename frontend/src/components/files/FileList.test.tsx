@@ -76,6 +76,40 @@ describe('FileList touch + click + keyboard opening (SOL-026, fable H14)', () =>
     expect(onDoubleClick).not.toHaveBeenCalled();
   });
 
+  it('a cancelled touch opens and downloads nothing', () => {
+    const onDoubleClick = vi.fn();
+    const { getAllByRole } = renderList([], { onDoubleClick });
+    for (const row of getAllByRole('option')) {
+      fireEvent.touchStart(row, { touches: [{ clientX: 10, clientY: 10 }] });
+      fireEvent.touchCancel(row);
+      fireEvent.touchEnd(row);
+    }
+    expect(onDoubleClick).not.toHaveBeenCalled();
+  });
+
+  it('a cancelled touch does not open the context menu later', () => {
+    vi.useFakeTimers();
+    try {
+      const { getAllByRole, queryByRole } = renderList();
+      const folder = getAllByRole('option')[0];
+      fireEvent.touchStart(folder, { touches: [{ clientX: 10, clientY: 10 }] });
+      fireEvent.touchCancel(folder);
+      act(() => { vi.advanceTimersByTime(600); });
+      expect(queryByRole('menu')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a touchstart with no touch points is ignored', () => {
+    const onDoubleClick = vi.fn();
+    const { getAllByRole } = renderList([], { onDoubleClick });
+    const folder = getAllByRole('option')[0];
+    fireEvent.touchStart(folder, { touches: [] });
+    fireEvent.touchEnd(folder);
+    expect(onDoubleClick).not.toHaveBeenCalled();
+  });
+
   it('a long press opens the context menu instead of the folder', () => {
     vi.useFakeTimers();
     try {

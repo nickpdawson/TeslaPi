@@ -41,6 +41,8 @@ export function ProvisionProgress({ onComplete, onError }: ProvisionProgressProp
     let finished = false;
     // Consecutive polls that saw no run in progress and no finish.
     let idlePolls = 0;
+    // A slow response must not overlap the next tick, or idlePolls double-counts.
+    let inFlight = false;
 
     const stop = () => {
       finished = true;
@@ -48,7 +50,16 @@ export function ProvisionProgress({ onComplete, onError }: ProvisionProgressProp
     };
 
     const poll = async () => {
-      if (finished) return;
+      if (finished || inFlight) return;
+      inFlight = true;
+      try {
+        await pollOnce();
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const pollOnce = async () => {
       try {
         const data = await get<SetupProvisionProgress>('/setup/provision/progress');
         if (finished) return;

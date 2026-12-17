@@ -423,10 +423,17 @@
   flex-shrink: 0;
 }
 
+.status-bar__dot {
+  margin-right: var(--space-2);
+}
+
 /* Phones: drop the brand and status text so all six nav targets fit. */
 @media (max-width: 599px) {
   .status-bar__label {
     display: none;
+  }
+  .status-bar__dot {
+    margin-right: 0;
   }
 }
 
@@ -434,7 +441,22 @@
   .app-header__brand {
     display: none;
   }
+  /* 360px budget: 8 padding + 6x44 links + 5x2 gaps + 16 status + 2 + 44 toggle = 344. */
+  .app-header__inner {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
   .main-nav__link {
     padding: 0;
+  }
+  .main-nav__link + .main-nav__link {
+    margin-left: 2px;
+  }
+  .status-bar {
+    margin-left: 4px;
+    margin-right: 4px;
+  }
+  .app-header__actions > * + * {
+    margin-left: 2px;
   }
 }

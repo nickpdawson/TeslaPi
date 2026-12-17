@@ -22,13 +22,13 @@ export function StatusBar() {
   return (
     <div class="status-bar" role="status" aria-label={label} title={label}>
       <span
+        class="status-bar__dot"
         style={{
           width: '8px',
           height: '8px',
           borderRadius: '50%',
           background: color,
           display: 'inline-block',
-          marginRight: 'var(--space-2)',
           animation: pulsing ? 'pulse 2s ease-in-out infinite' : 'none',
           boxShadow: `0 0 6px ${color}`,
         }}

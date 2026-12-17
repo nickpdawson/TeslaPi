@@ -100,8 +100,17 @@ export function FileList({
     setCtxMenu({ x: e.clientX, y: e.clientY, entry });
   }
 
+  function clearLongPress() {
+    if (longPressTimer.current) {
+      clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+  }
+
   function handleTouchStart(entry: FileEntry, e: TouchEvent) {
+    clearLongPress();
     const touch = e.touches[0];
+    if (!touch) return;
     touchState.current = { entry, x: touch.clientX, y: touch.clientY, longPress: false };
     longPressTimer.current = setTimeout(() => {
       if (touchState.current) touchState.current.longPress = true;
@@ -117,19 +126,22 @@ export function FileList({
     const touch = e.touches[0];
     // A finger that moves is scrolling/dragging, not a tap — cancel both.
     if (st && touch && (Math.abs(touch.clientX - st.x) > 10 || Math.abs(touch.clientY - st.y) > 10)) {
-      if (longPressTimer.current) {
-        clearTimeout(longPressTimer.current);
-        longPressTimer.current = null;
-      }
+      clearLongPress();
       touchState.current = null;
     }
   }
 
+  // The OS took the touch (scroll, gesture, alert): drop it without opening anything.
+  function handleTouchCancel() {
+    clearLongPress();
+    touchState.current = null;
+  }
+
+  // A pending long-press must not fire setState after unmount.
+  useEffect(() => clearLongPress, []);
+
   function handleTouchEnd() {
-    if (longPressTimer.current) {
-      clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
-    }
+    clearLongPress();
     const st = touchState.current;
     touchState.current = null;
     if (!st) return;  // was a scroll/drag/cancel
@@ -246,7 +258,7 @@ export function FileList({
             onTouchStart={(e) => handleTouchStart(entry, e)}
             onTouchMove={handleTouchMove}
             onTouchEnd={handleTouchEnd}
-            onTouchCancel={handleTouchEnd}
+            onTouchCancel={handleTouchCancel}
           >
             <div class="file-list__col-name">
               <FileIcon entry={entry} />

@@ -72,6 +72,9 @@ export function FileBrowser(_props: FileBrowserProps) {
   const [newFolderMode, setNewFolderMode] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const dragCounter = useRef(0);
+  const treeToggleRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const drawerWasOpen = useRef(false);
   // Abort functions for in-flight uploads, keyed by upload id, so Cancel can stop
   // the actual XHR transfer (not just flip UI state).
   const uploadAborts = useRef<Map<string, () => void>>(new Map());
@@ -231,6 +234,12 @@ export function FileBrowser(_props: FileBrowserProps) {
     }
   }
 
+  // Leaving the page must not leave uploads running with nobody watching them.
+  useEffect(() => () => {
+    uploadAborts.current.forEach((abort) => abort());
+    uploadAborts.current.clear();
+  }, []);
+
   function cancelUpload(id: string) {
     // Actually abort the transfer, then mark it cancelled.
     uploadAborts.current.get(id)?.();
@@ -271,6 +280,26 @@ export function FileBrowser(_props: FileBrowserProps) {
     if (!isMobile) setTreeDrawerOpen(false);
   }, [isMobile]);
 
+  // Drawer focus: move into it on open, back to the toggle on close.
+  useEffect(() => {
+    if (treeDrawerOpen) {
+      drawerWasOpen.current = true;
+      drawerRef.current?.querySelector<HTMLElement>('button')?.focus();
+    } else if (drawerWasOpen.current) {
+      drawerWasOpen.current = false;
+      treeToggleRef.current?.focus();
+    }
+  }, [treeDrawerOpen]);
+
+  useEffect(() => {
+    if (!treeDrawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTreeDrawerOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [treeDrawerOpen]);
+
   function toggleTree() {
     if (isMobile) setTreeDrawerOpen((v) => !v);
     else setShowTree((v) => !v);
@@ -307,6 +336,7 @@ export function FileBrowser(_props: FileBrowserProps) {
       <div class="fb__toolbar">
         {/* Mobile tree toggle */}
         <button
+          ref={treeToggleRef}
           class="fb__tool-btn fb__tree-toggle"
           onClick={toggleTree}
           aria-label="Show folders"
@@ -436,7 +466,14 @@ export function FileBrowser(_props: FileBrowserProps) {
         {isMobile && treeDrawerOpen && (
           <>
             <div class="fb__tree-backdrop" onClick={() => setTreeDrawerOpen(false)} />
-            <div class="fb__tree-drawer" id="fb-tree" role="dialog" aria-label="Folders">
+            <div
+              ref={drawerRef}
+              class="fb__tree-drawer"
+              id="fb-tree"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Folders"
+            >
               <div class="fb__tree-drawer-header">
                 <span class="text-sm font-medium">Folders</span>
                 <button

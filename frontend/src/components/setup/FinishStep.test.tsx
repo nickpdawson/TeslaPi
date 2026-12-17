@@ -111,6 +111,80 @@ describe('FinishStep completion flow (fable H13)', () => {
     expect(onFinished).not.toHaveBeenCalled();
   });
 
+  it('fails closed when provisioningStarted is false and the progress check fails', async () => {
+    const onFinished = vi.fn();
+    const onComplete = vi.fn().mockResolvedValue({ provisioningStarted: false });
+    get.mockRejectedValue(new Error('network down'));
+    const { getByText, findByRole, queryByText } = render(
+      <FinishStep {...baseProps} onComplete={onComplete} onFinished={onFinished} />,
+    );
+    fireEvent.click(getByText('Complete Setup'));
+    expect((await findByRole('alert')).textContent).toContain('Could not check provisioning status');
+    expect(queryByText('Setup Complete')).toBeNull();
+    expect(onFinished).not.toHaveBeenCalled();
+  });
+
+  it('shows the progress error when provisioningStarted is false', async () => {
+    const onFinished = vi.fn();
+    const onComplete = vi.fn().mockResolvedValue({ provisioningStarted: false });
+    get.mockResolvedValue(progress({ step: 3, error: 'partition failed' }));
+    const { getByText, findByRole } = render(
+      <FinishStep {...baseProps} onComplete={onComplete} onFinished={onFinished} />,
+    );
+    fireEvent.click(getByText('Complete Setup'));
+    expect((await findByRole('alert')).textContent).toContain('partition failed');
+    expect(onFinished).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when nothing is running, nothing finished and hardware is not set up', async () => {
+    const onFinished = vi.fn();
+    const onComplete = vi.fn().mockResolvedValue({ provisioningStarted: false });
+    get.mockImplementation((path: string) =>
+      Promise.resolve(path === '/setup/hardware'
+        ? { setupComplete: false }
+        : progress({ running: false, overallProgress: 0 })),
+    );
+    const { getByText, findByRole } = render(
+      <FinishStep {...baseProps} onComplete={onComplete} onFinished={onFinished} />,
+    );
+    fireEvent.click(getByText('Complete Setup'));
+    expect((await findByRole('alert')).textContent).toContain('Provisioning did not start');
+    expect(get).toHaveBeenCalledWith('/setup/hardware');
+    expect(onFinished).not.toHaveBeenCalled();
+  });
+
+  it('finishes when provisioningStarted is false but the hardware reports setup complete', async () => {
+    const onFinished = vi.fn();
+    const onComplete = vi.fn().mockResolvedValue({ provisioningStarted: false });
+    get.mockImplementation((path: string) =>
+      Promise.resolve(path === '/setup/hardware'
+        ? { setupComplete: true }
+        : progress({ running: false, overallProgress: 0 })),
+    );
+    const { getByText, findByText } = render(
+      <FinishStep {...baseProps} onComplete={onComplete} onFinished={onFinished} />,
+    );
+    fireEvent.click(getByText('Complete Setup'));
+    await findByText('Setup Complete');
+    expect(onFinished).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the provisioning view when provisioningStarted is false but a run is going', async () => {
+    const onFinished = vi.fn();
+    const onComplete = vi.fn().mockResolvedValue({ provisioningStarted: false });
+    get.mockImplementation((path: string) =>
+      Promise.resolve(path === '/setup/provision/progress'
+        ? progress({ running: true, step: 2, overallProgress: 0.1 })
+        : { log: '' }),
+    );
+    const { getByText, findByText } = render(
+      <FinishStep {...baseProps} onComplete={onComplete} onFinished={onFinished} />,
+    );
+    fireEvent.click(getByText('Complete Setup'));
+    await findByText('Hardware Provisioning');
+    expect(onFinished).not.toHaveBeenCalled();
+  });
+
   it('disables Complete Setup until the drive wipe is confirmed', () => {
     const onComplete = vi.fn();
     const { getByText } = render(
@@ -149,6 +223,25 @@ describe('FinishStep next-step links (fable H15)', () => {
     const { getByText } = await renderComplete();
     fireEvent.click(getByText('Set up WireGuard VPN'));
     expect(route).toHaveBeenCalledWith('/network');
+  });
+
+  it('leaves modified clicks to the browser and stops propagation on plain ones', async () => {
+    const { getByText } = await renderComplete();
+    const link = getByText('Set up WireGuard VPN').closest('a')!;
+    // Cmd-click: the handler leaves it alone (no preventDefault, no in-app route).
+    // The outer listener records that, then cancels so jsdom does not try to navigate.
+    let preventedByHandler: boolean | null = null;
+    const record = (e: Event) => { preventedByHandler = e.defaultPrevented; e.preventDefault(); };
+    link.parentElement!.addEventListener('click', record);
+    fireEvent.click(link, { metaKey: true });
+    link.parentElement!.removeEventListener('click', record);
+    expect(preventedByHandler).toBe(false);
+    expect(route).not.toHaveBeenCalled();
+    const outer = vi.fn();
+    link.parentElement!.addEventListener('click', outer);
+    fireEvent.click(link);
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(outer).not.toHaveBeenCalled();
   });
 
   it('Go to Dashboard routes to /', async () => {

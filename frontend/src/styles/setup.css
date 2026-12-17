@@ -1050,6 +1050,8 @@
 .setup-wipe-confirm__box {
   width: 24px;
   height: 24px;
+  min-width: 24px;
+  min-height: 24px;
   flex-shrink: 0;
   margin-right: var(--space-3);
   accent-color: var(--color-error);

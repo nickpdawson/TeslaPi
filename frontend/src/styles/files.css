@@ -915,3 +915,16 @@
     padding: var(--space-3) var(--space-4);
   }
 }
+
+/* The drawer only shows on phones/tablets: give tree rows 44px touch targets.
+   Placed after the base tree rules so these win; no flex gap (old Tesla Chromium). */
+.fb__tree-drawer .file-tree__node,
+.fb__tree-drawer .file-tree__node--root {
+  min-height: 44px;
+}
+
+.fb__tree-drawer .file-tree__arrow {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+}
