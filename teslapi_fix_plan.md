@@ -13,7 +13,7 @@ Open work is tracked in GitLab `shift-human/teslapi` (project 11). This section 
 **Done**
 - v0.2.0 / v0.3.0 (released, hardware-verified): Phase 0 sync resilience, Phase 1 auth gate + injection/traversal/OTA-upload/setup-masking fixes + `127.0.0.1` bind, Phase 2 gadget/fs integrity, Phase 4 backend contract fixes + path-drift guard, Phase 5 truthful status, archived-clip playback from the NAS.
 - v0.4.0 (merged 2026-12-17, issues #1–#5 in `status/device-qa`): encrypted dashcam clip archiving; NAS-verified cam auto-purge with gadget hold + serialized gadget-down windows; fail-closed per-artist music indexer and the idle-unmount fix (#2); partial-batch reconciliation, automatic re-index, music auto-resume and `MUSIC_*` share config (#3); truthful Music UI (#4); Phase 6a nav, setup wizard safety, drive-wipe confirm, Files touch/drawer/upload abort (#5).
-- Phase 7 (#8, this branch): README/CHANGELOG cleanup, CI shell-syntax job + bundle-size guard + explicit typecheck, OpenAPI/snake_case contract tests, Tesla CSS guard, `test_auth` flake fix.
+- Phase 7 (#8): README/CHANGELOG cleanup, CI shell-syntax job + bundle-size guard + explicit typecheck, OpenAPI/snake_case contract tests, Tesla CSS guard, `test_auth` flake fix.
 
 **Not done**
 - v0.4.0 device QA on the car's Pi: deploy, full 1,989-artist re-index, music sync, Phase 6a on the Tesla browser. Waits on Nick's go-ahead.

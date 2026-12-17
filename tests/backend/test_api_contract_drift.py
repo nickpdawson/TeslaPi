@@ -1,9 +1,13 @@
-"""Phase 4 guard: every literal frontend API path must resolve to a backend route.
+"""Contract guards between the frontend and the backend.
 
-This catches the whole class of contract-drift bugs (frontend calling an endpoint the
-backend doesn't define -> 404/405) statically, so they can't silently re-drift. It
-checks PATHS only (not request/response shapes); template-literal paths with runtime
-variables are skipped since they can't be matched statically.
+- Route paths: every literal frontend API path must resolve to a backend route, so a
+  frontend call to an endpoint the backend doesn't define (404/405) fails here instead
+  of on the car. Template-literal paths with runtime variables are skipped since they
+  can't be matched statically.
+- Response shapes: OpenAPI schemas and runtime responses for the status and dashcam
+  endpoints must carry the expected fields and use snake_case keys.
+- Tesla browser CSS: stylesheets must not use `backdrop-filter`, or flexbox `gap`,
+  `row-gap` and `column-gap` outside the exempt grid files.
 """
 import re
 from pathlib import Path
@@ -158,7 +162,7 @@ def test_dashcam_events_response_is_snake_case(client):
     events = client.get("/api/dashcam/events").json()
     assert isinstance(events, list) and events, "dev-mode mock events missing"
     for ev in events:
-        assert {"id", "type", "timestamp", "cameras", "archived"} <= ev.keys()
+        assert {"id", "type", "timestamp", "cameras", "archived", "encrypted"} <= ev.keys()
     assert not _non_snake_keys(events)
 
 
@@ -171,7 +175,9 @@ def test_dashcam_events_response_is_snake_case(client):
 
 _STYLES = REPO / "frontend" / "src" / "styles"
 _GAP_EXEMPT = {"dashcam.css"}
-_GAP_RE = re.compile(r"(?<![-\w])gap\s*:")
+# Matches gap/row-gap/column-gap only as a declaration (after `{`, `;` or at line
+# start), so selectors such as `.gap:hover` don't trip it.
+_GAP_RE = re.compile(r"(?:^|[{;])\s*(?:(?:row|column)-)?gap\s*:", re.M)
 
 
 def _css_without_comments(path: Path) -> str:

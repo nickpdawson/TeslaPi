@@ -101,7 +101,7 @@ The TeslaPi backend also supports direct REST API integration:
 ### Design
 - Dark mode by default with light mode toggle
 - Responsive layout: single column on mobile, multi-column on desktop
-- Tesla browser compatible (1200x600 viewport, no backdrop-filter, touch targets at least 44px)
+- Tesla browser compatible (1200x600 viewport, no backdrop-filter, touch targets at least 44px on the main controls; see [Known limitations](#known-limitations))
 - Skeleton loading states, toast notifications, smooth CSS transitions
 - Progressive Web App support for mobile "Add to Home Screen"
 
@@ -207,7 +207,9 @@ drives.json) persists across every update. Pick whichever path fits:
 **Option A — In-app updater (easiest).** Open **Settings → System / Updates** in the
 web UI. TeslaPi checks the GitHub releases API, shows the latest version and its
 changelog, and applies it on request. The updater backs up the current install first
-and automatically rolls back if the new version fails to come up.
+and has rollback built in, but it restarts `teslapi.service` from inside its own cgroup,
+so a failed update may not roll back on its own until that is fixed (`#7`, see
+[Known limitations](#known-limitations)). Check the first boot after an update.
 
 **Option B — Deploy from a dev machine.** Builds from source and pushes over SSH:
 
@@ -228,9 +230,10 @@ sudo bash deploy/update.sh /tmp/teslapi.tar.gz /tmp/teslapi-backup
 #   cd /tmp && tar xzf teslapi.tar.gz && sudo bash teslapi/install.sh
 ```
 
-Any path only restarts `teslapi.service` and `nginx`; the USB gadget and the teslausb
-`archiveloop` daemon are left untouched, so an update never interrupts dashcam
-recording or disconnects the car's drives. After updating, confirm the running version:
+Any path only restarts `teslapi.service` and `nginx`. The USB gadget is left untouched,
+so an update never interrupts dashcam recording or disconnects the car's drives.
+`install.sh` disables the legacy `teslausb.service` (upstream's `archiveloop`) because
+TeslaPi archives clips itself. After updating, confirm the running version:
 
 ```bash
 curl -s http://<pi-ip>/api/health   # {"status":"ok","version":"<installed version>",...}
@@ -263,7 +266,7 @@ The check looks at the source share, not the drive, and syncs never delete anyth
 cd frontend
 npm install
 npm run dev        # Start Vite dev server with hot reload
-npm run build      # Production build to dist/
+npm run build      # Production build to ../dist/frontend/
 npm run preview    # Preview production build locally
 ```
 
