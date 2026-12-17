@@ -260,7 +260,10 @@ def browse_paginated(mountpoint: str, path: str = "/", offset: int = 0, limit: i
 def get_music_share_config() -> dict | None:
     """Read music share config from teslausb_setup_variables.conf.
 
-    Looks for music_share_* keys or MUSIC_SHARE_NAME + ARCHIVE_SERVER.
+    Each value comes from the lowercase music_share_* key, then the teslausb
+    MUSIC_* key, then the archive share's ARCHIVE_SERVER / SHARE_* key.
+    Credentials are taken as a set: when a music user is configured, the archive
+    share's password and domain are never paired with it.
     Returns dict with: server, share_name, share_type, username, password, domain.
     """
     from backend.services.config_manager import read_config
@@ -269,13 +272,21 @@ def get_music_share_config() -> dict | None:
     if not cfg:
         return None
 
-    # Try music_share_* keys first
-    server = cfg.get("music_share_server") or cfg.get("ARCHIVE_SERVER", "")
+    server = cfg.get("music_share_server") or cfg.get("MUSIC_SERVER") or cfg.get("ARCHIVE_SERVER", "")
     share_name = cfg.get("music_share_name") or cfg.get("MUSIC_SHARE_NAME", "")
-    share_type = cfg.get("music_share_type", "cifs")
-    username = cfg.get("music_share_user") or cfg.get("SHARE_USER", "")
-    password = cfg.get("music_share_pass") or cfg.get("SHARE_PASSWORD", "")
-    domain = cfg.get("music_share_domain") or cfg.get("SHARE_DOMAIN", "")
+    share_type = cfg.get("music_share_type") or cfg.get("MUSIC_SHARE_TYPE") or "cifs"
+
+    music_user = cfg.get("music_share_user") or cfg.get("MUSIC_USER", "")
+    music_password = (
+        cfg.get("music_share_pass") or cfg.get("MUSIC_PASSWORD") or cfg.get("MUSIC_PASS", "")
+    )
+    music_domain = cfg.get("music_share_domain") or cfg.get("MUSIC_DOMAIN", "")
+    if music_user:
+        username, password, domain = music_user, music_password, music_domain
+    else:
+        username = cfg.get("SHARE_USER", "")
+        password = music_password or cfg.get("SHARE_PASSWORD", "")
+        domain = music_domain or cfg.get("SHARE_DOMAIN", "")
 
     if not server or not share_name:
         return None

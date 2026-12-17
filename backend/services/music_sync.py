@@ -225,6 +225,100 @@ async def _mark_batch_synced(db_path: str, batch: list[str]) -> None:
             raise
 
 
+async def _prune_missing_files(db_path: str, paths: list[str]) -> None:
+    """Delete index rows for files that no longer exist on the source share, retrying
+    on a transient lock like _mark_batch_synced. A "new" sync selects synced=0 rows,
+    so a row whose file is gone would otherwise be retried (and fail) forever."""
+    for attempt in range(_DB_WRITE_RETRIES):
+        try:
+            async with _connect(db_path) as db:
+                for path in paths:
+                    await db.execute("DELETE FROM music_files WHERE path = ?", (path,))
+                await db.commit()
+            return
+        except Exception as exc:  # aiosqlite raises sqlite3.OperationalError
+            if "locked" in str(exc).lower() and attempt < _DB_WRITE_RETRIES - 1:
+                await asyncio.sleep(_DB_WRITE_RETRY_DELAY_SEC * (attempt + 1))
+                continue
+            raise
+
+
+def _share_has_entries() -> bool:
+    """True if the source mount lists at least one entry. An unmounted mountpoint is
+    an empty directory, and every file would look deleted from it."""
+    try:
+        with os.scandir(SHARE_MOUNT) as it:
+            return any(True for _ in it)
+    except OSError:
+        return False
+
+
+def _classify_batch_files(batch: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split a batch into (verified, vanished, unresolved) by looking at both ends.
+
+    verified: on the drive with the same size as the source.
+    vanished: no longer on the source share.
+    unresolved: still on the source but missing or a different size on the drive.
+    """
+    verified: list[str] = []
+    vanished: list[str] = []
+    unresolved: list[str] = []
+    for path in batch:
+        rel = path.lstrip("/")
+        src = os.path.join(SHARE_MOUNT, rel)
+        dst = os.path.join(MUSIC_DEST, rel)
+        try:
+            if not os.path.exists(src):
+                vanished.append(path)
+            elif os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src):
+                verified.append(path)
+            else:
+                unresolved.append(path)
+        except OSError:
+            unresolved.append(path)
+    return verified, vanished, unresolved
+
+
+async def _reconcile_partial_batch(job_id: int, batch: list[str], db_path: str) -> tuple[int, int, int]:
+    """Settle each file of a batch rsync finished with exit 23/24.
+
+    rsync reports one exit code for the whole batch, so a single file deleted from
+    the NAS used to leave all 50 files unsynced, and the next sync failed the same
+    way, forever. Here each file is checked on its own: files deleted from the
+    source are dropped from the index, files already on the drive at full size are
+    marked synced, and only the rest stay unsynced for a retry.
+
+    Nothing is pruned unless the share answers and lists entries: a dropped or
+    unmounted share makes every file look deleted.
+
+    Returns ``(verified_count, pruned_count, unresolved_count)``.
+    """
+    if not await _share_responsive() or not await asyncio.to_thread(_share_has_entries):
+        logger.warning(
+            "Sync job %d: share not responding; leaving %d file(s) of the partial batch unsynced",
+            job_id, len(batch),
+        )
+        return 0, 0, len(batch)
+
+    verified, vanished, unresolved = await asyncio.to_thread(_classify_batch_files, batch)
+
+    if vanished:
+        await _prune_missing_files(db_path, vanished)
+        logger.warning(
+            "Sync job %d: removed %d file(s) from the index that are gone from the share: %s",
+            job_id, len(vanished), ", ".join(vanished[:5]) + (" ..." if len(vanished) > 5 else ""),
+        )
+    if verified:
+        await _mark_batch_synced(db_path, verified)
+    if unresolved:
+        logger.warning(
+            "Sync job %d: %d file(s) still not copied: %s",
+            job_id, len(unresolved),
+            ", ".join(unresolved[:5]) + (" ..." if len(unresolved) > 5 else ""),
+        )
+    return len(verified), len(vanished), len(unresolved)
+
+
 async def unsynced_album_paths(db_path: str) -> list[str]:
     """"/artist/album" for every album with a file not yet on the drive.
 
@@ -556,14 +650,19 @@ async def _select_index_files(db, paths: list[str], mode: str) -> list[tuple[str
     else:
         # One query per selection path: an OR chain over ~1000 albums exceeds
         # SQLite's expression-depth limit.
-        queries = [
-            (
+        # Index paths start with "/", so "Artist/Album" and "/Artist/Album/" must
+        # both become "/Artist/Album".
+        queries = []
+        for path in paths:
+            norm = "/" + path.strip("/")
+            if norm == "/":
+                queries.append(("SELECT path, size_bytes FROM music_files", []))
+                continue
+            queries.append((
                 "SELECT path, size_bytes FROM music_files "
                 "WHERE path = ? OR path LIKE ? ESCAPE '\\'",
-                [path.rstrip("/"), _like_escape(path.rstrip("/")) + "/%"],
-            )
-            for path in paths
-        ]
+                [norm, _like_escape(norm) + "/%"],
+            ))
     files: dict[str, int] = {}
     for query, args in queries:
         async with db.execute(query, args) as cursor:
@@ -687,7 +786,7 @@ async def _sync_file_list_in_batches(job_id: int, file_list: list[str], db_path:
         job_id, len(file_list), len(batches), _SYNC_BATCH_FILES,
     )
 
-    copied_files = 0    # files in fully-transferred batches (authoritative count)
+    copied_files = 0    # files marked synced by this job (authoritative count)
     copied_bytes = 0    # bytes transferred so far, for a monotonic UI total
     any_partial = False
 
@@ -725,12 +824,21 @@ async def _sync_file_list_in_batches(job_id: int, file_list: list[str], db_path:
                 bytes_copied=copied_bytes,
             )
         elif rc in (23, 24):
-            # Partial batch (vanished/unreadable files). Leave these unsynced so the
-            # next sync retries the gaps; keep going with the remaining batches.
-            any_partial = True
+            # Partial batch (vanished/unreadable files). Settle it file by file: drop
+            # files deleted from the NAS, mark the ones already on the drive, and
+            # leave only the rest unsynced for the next sync. Keep going either way.
+            verified, pruned, unresolved = await _reconcile_partial_batch(job_id, batch, db_path)
+            copied_files += verified
+            if unresolved:
+                any_partial = True
             logger.warning(
-                "Sync job %d: batch %d/%d partial (rsync %s)",
-                job_id, batch_idx, len(batches), rc,
+                "Sync job %d: batch %d/%d partial (rsync %s): %d verified, %d pruned, %d unresolved",
+                job_id, batch_idx, len(batches), rc, verified, pruned, unresolved,
+            )
+            await _update_job(
+                db_path, job_id,
+                files_copied=copied_files,
+                bytes_copied=copied_bytes,
             )
         else:
             # Hard failure after the supervisor exhausted its own retries — the
@@ -740,11 +848,15 @@ async def _sync_file_list_in_batches(job_id: int, file_list: list[str], db_path:
                 f"rsync failed on batch {batch_idx}/{len(batches)}: {err}"
             )
 
+    # Write the counters with the status. The progress stream leaves rsync's
+    # checked-file count in files_copied even when nothing transferred, and auto-sync
+    # reads files_copied to decide how soon to retry.
     if any_partial:
-        # files_copied already reflects only the fully-transferred batches.
         await _update_job(
             db_path, job_id,
             status="partial",
+            files_copied=copied_files,
+            bytes_copied=copied_bytes,
             error_message="Some files could not be copied; they will retry on the next sync.",
         )
     else:
@@ -752,6 +864,7 @@ async def _sync_file_list_in_batches(job_id: int, file_list: list[str], db_path:
             db_path, job_id,
             status="completed",
             files_copied=copied_files,
+            bytes_copied=copied_bytes,
         )
 
 

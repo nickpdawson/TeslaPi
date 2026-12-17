@@ -284,6 +284,13 @@ def test_partial_batch_left_unsynced_and_sync_continues(db_path, monkeypatch):
     paths = [f"/art/alb/{i}.mp3" for i in range(6)]  # 3 batches of 2
     _seed(db_path, paths)
     jid = _new_job(db_path)
+
+    # No share to check against, so the partial batch stays unresolved (the host
+    # running the tests might have a real /mnt/music_share).
+    async def unresponsive(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(ms, "_share_responsive", unresponsive)
     # middle batch is a partial (rsync 23) — must NOT abort the whole sync
     calls = _patch_supervise(monkeypatch, [
         (True, 0, "", 1000),
@@ -358,3 +365,176 @@ def test_cancel_between_batches_raises(db_path, monkeypatch):
         _run(ms._sync_file_list_in_batches(jid, paths, db_path))
     assert state["n"] == 1  # only the first batch ran
     ms._active_sync["cancelled"] = False  # don't leak the flag to other tests
+
+
+# --- terminal counters + per-file reconciliation of partial batches -----------
+#
+# Live failure (Pi, jobs #37-#1178): a batch where some files were deleted from the
+# NAS exits rsync 23. The whole batch stayed synced=0 forever, and the job ended
+# "partial" with files_copied=46 left over from rsync's checked-file count, so
+# auto-sync retried every 30 min with nothing to copy.
+
+def _share_tree(tmp_path, monkeypatch, responsive=True):
+    src = tmp_path / "share"
+    dst = tmp_path / "drive" / "Music"
+    src.mkdir()
+    dst.mkdir(parents=True)
+    monkeypatch.setattr(ms, "SHARE_MOUNT", str(src))
+    monkeypatch.setattr(ms, "MUSIC_DEST", str(dst))
+
+    async def fake_responsive(*_a, **_k):
+        return responsive
+
+    monkeypatch.setattr(ms, "_share_responsive", fake_responsive)
+    return src, dst
+
+
+def _put(root, path, size):
+    p = root / path.lstrip("/")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"x" * size)
+
+
+def _all_paths(db_path):
+    con = sqlite3.connect(db_path)
+    rows = con.execute("SELECT path FROM music_files").fetchall()
+    con.close()
+    return {r[0] for r in rows}
+
+
+def test_partial_job_overwrites_stale_stream_files_copied(db_path, monkeypatch):
+    # The stream wrote files_copied=46 during the run; the job copied nothing.
+    _init(db_path)
+    ms._active_sync["cancelled"] = False
+    paths = [f"/art/alb/{i}.mp3" for i in range(2)]
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE music_sync_jobs SET files_copied=46, bytes_copied=999 WHERE id=?", (jid,))
+    con.commit()
+    con.close()
+    _patch_supervise(monkeypatch, [(False, 23, "link_stat failed", 0)])
+
+    _run(ms._sync_file_list_in_batches(jid, paths, db_path))
+
+    job = _job(db_path, jid)
+    assert job["status"] == "partial"
+    assert job["files_copied"] == 0
+    assert job["bytes_copied"] == 0
+
+
+def test_completed_job_writes_bytes_copied(db_path, monkeypatch):
+    _init(db_path)
+    ms._active_sync["cancelled"] = False
+    paths = ["/art/alb/1.mp3"]
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE music_sync_jobs SET files_copied=46, bytes_copied=999999 WHERE id=?", (jid,))
+    con.commit()
+    con.close()
+    _patch_supervise(monkeypatch, [(True, 0, "", 700)])
+
+    _run(ms._sync_file_list_in_batches(jid, paths, db_path))
+
+    job = _job(db_path, jid)
+    assert job["status"] == "completed"
+    assert (job["files_copied"], job["bytes_copied"]) == (1, 700)
+
+
+def test_partial_batch_resolves_when_vanished_pruned_and_rest_on_drive(db_path, monkeypatch, tmp_path):
+    _init(db_path)
+    ms._active_sync["cancelled"] = False
+    src, dst = _share_tree(tmp_path, monkeypatch)
+    on_drive = ["/Bee Gees/Main Course/1.flac", "/Bee Gees/Main Course/2.flac"]
+    vanished = ["/Bee Gees/Living Eyes/1.flac", "/Bee Gees/Living Eyes/2.flac"]
+    for p in on_drive:
+        _put(src, p, 300)
+        _put(dst, p, 300)
+    paths = sorted(on_drive + vanished)
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+    _patch_supervise(monkeypatch, [(False, 23, "link_stat failed", 0)])
+
+    _run(ms._sync_file_list_in_batches(jid, paths, db_path))
+
+    assert _all_paths(db_path) == set(on_drive)        # vanished rows pruned
+    assert _synced(db_path) == set(on_drive)           # present files marked
+    job = _job(db_path, jid)
+    assert job["status"] == "completed"
+    assert job["files_copied"] == 2
+    # Nothing left for the next "new" sync.
+    assert _run(ms.unsynced_album_paths(db_path)) == []
+
+
+def test_partial_batch_keeps_unresolved_files_unsynced(db_path, monkeypatch, tmp_path):
+    _init(db_path)
+    ms._active_sync["cancelled"] = False
+    src, dst = _share_tree(tmp_path, monkeypatch)
+    good = "/A/x/good.mp3"
+    missing_on_drive = "/A/x/missing.mp3"
+    short_on_drive = "/A/x/short.mp3"
+    gone = "/A/x/gone.mp3"
+    for p in (good, missing_on_drive, short_on_drive):
+        _put(src, p, 500)
+    _put(dst, good, 500)
+    _put(dst, short_on_drive, 120)   # rsync --partial leftover
+    paths = [good, gone, missing_on_drive, short_on_drive]
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+    _patch_supervise(monkeypatch, [(False, 23, "partial", 120)])
+
+    _run(ms._sync_file_list_in_batches(jid, paths, db_path))
+
+    assert gone not in _all_paths(db_path)
+    assert _synced(db_path) == {good}
+    job = _job(db_path, jid)
+    assert job["status"] == "partial"
+    assert job["files_copied"] == 1
+    assert job["bytes_copied"] == 120
+
+
+def test_partial_batch_prunes_nothing_when_share_unresponsive(db_path, monkeypatch, tmp_path):
+    _init(db_path)
+    ms._active_sync["cancelled"] = False
+    src, dst = _share_tree(tmp_path, monkeypatch, responsive=False)
+    _put(src, "/A/x/keep.mp3", 10)   # mount not empty; only the probe fails
+    paths = ["/A/x/gone1.mp3", "/A/x/gone2.mp3"]
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+    _patch_supervise(monkeypatch, [(False, 23, "", 0)])
+
+    _run(ms._sync_file_list_in_batches(jid, paths, db_path))
+
+    assert _all_paths(db_path) == set(paths)
+    assert _synced(db_path) == set()
+    assert _job(db_path, jid)["status"] == "partial"
+
+
+def test_partial_batch_prunes_nothing_when_mount_is_empty(db_path, monkeypatch, tmp_path):
+    # An unmounted mountpoint is an empty directory; every file would look deleted.
+    _init(db_path)
+    ms._active_sync["cancelled"] = False
+    _share_tree(tmp_path, monkeypatch, responsive=True)
+    paths = ["/A/x/1.mp3", "/A/x/2.mp3"]
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+
+    result = _run(ms._reconcile_partial_batch(jid, paths, db_path))
+
+    assert result == (0, 0, 2)
+    assert _all_paths(db_path) == set(paths)
+
+
+def test_prune_missing_files_retries_transient_lock(db_path, monkeypatch):
+    _init(db_path)
+    paths = ["/a/b/1.mp3", "/a/b/2.mp3", "/a/b/3.mp3"]
+    _seed(db_path, paths)
+    monkeypatch.setattr(ms, "_DB_WRITE_RETRY_DELAY_SEC", 0)
+    state = {"n": 0}
+    monkeypatch.setattr(ms, "_connect", _flaky_connect(1, state))
+
+    _run(ms._prune_missing_files(db_path, paths[:2]))
+
+    assert state["n"] == 2
+    assert _all_paths(db_path) == {paths[2]}
