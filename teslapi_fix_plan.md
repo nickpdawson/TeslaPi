@@ -6,26 +6,25 @@ Both reviews reach the same bottom line: **do not expose this on any network unt
 
 ---
 
-## STATUS — updated 2026-08-07 (v0.3.0 released)
+## STATUS — updated 2026-12-17 (v0.4.0 merged on `main`, not yet deployed)
 
-Progress against this plan after ~84 loop iterations. Full detail in `teslapi_work_log.md`.
+Open work is tracked in GitLab `shift-human/teslapi` (project 11). This section is a summary; the board is the source of truth. History: `teslapi_work_log.md` (iterations 1–87) and `developer_log.md`.
 
-**Primary goal — music AND video sync reliable — DONE, hardware-verified on joulesusb.**
-- Music sync: root cause was an orphaned "running" job (May-8) pinning the dashboard on "syncing" for 3 months + a stale index predating a 2026-04-21 share reorg. Fixed (startup reconciliation + re-index). Real albums verified landing on the drive.
-- Video: dashcam auto-archive (write) verified running; archived-clip playback (read/H2) now streams from the NAS — all 23k clips watchable.
+**Done**
+- v0.2.0 / v0.3.0 (released, hardware-verified): Phase 0 sync resilience, Phase 1 auth gate + injection/traversal/OTA-upload/setup-masking fixes + `127.0.0.1` bind, Phase 2 gadget/fs integrity, Phase 4 backend contract fixes + path-drift guard, Phase 5 truthful status, archived-clip playback from the NAS.
+- v0.4.0 (merged 2026-12-17, issues #1–#5 in `status/device-qa`): encrypted dashcam clip archiving; NAS-verified cam auto-purge with gadget hold + serialized gadget-down windows; fail-closed per-artist music indexer and the idle-unmount fix (#2); partial-batch reconciliation, automatic re-index, music auto-resume and `MUSIC_*` share config (#3); truthful Music UI (#4); Phase 6a nav, setup wizard safety, drive-wipe confirm, Files touch/drawer/upload abort (#5).
+- Phase 7 (#8, this branch): README/CHANGELOG cleanup, CI shell-syntax job + bundle-size guard + explicit typecheck, OpenAPI/snake_case contract tests, Tesla CSS guard, `test_auth` flake fix.
 
-**Phase status:**
-- Phase 0 (sync resilience) — DONE ✓ (mount-safety, stall/retry, exit-code policy, reconciliation; unit + hardware verified)
-- Phase 1 (security) — auth DONE ✓ (login gate + session cookies + Settings control); injection/traversal/OTA-gate/setup-masking verified + tested; 127.0.0.1 bind DONE. **Deferred (supervised):** 1f detached update restart (self-kills health-check/rollback), 1a root-drop/sudo-helper privilege separation.
-- Phase 2 (gadget & fs integrity) — DONE ✓ (2a disable fail-loud, 2b toggle scripts, 2c dashcam layout, 2d/2e/2f/2g)
-- Phase 4 (API contract drift) — backend items DONE ✓ (H3, M-F5, C9, SOL-019, H2) + contract-drift regression guard. Frontend request/response shapes verified snake_case-correct.
-- Phase 5 (truthful status) — DONE ✓
-- Phase 3 (provisioning) — NOT done; needs a fresh SD-card boot to validate (deploy-onto-working-teslausb is the tested path).
-- Phase 6 (UX/visual) — mostly NOT done; needs a browser (nav entry points, wizard race, drive-wipe confirm, mobile layout).
+**Not done**
+- v0.4.0 device QA on the car's Pi: deploy, full 1,989-artist re-index, music sync, Phase 6a on the Tesla browser. Waits on Nick's go-ahead.
+- #7 Phase 1f: detached OTA restart (`systemd-run`) so health-check/rollback survive the service restart. In progress.
+- #6 Phase 6b: modal accessibility, reduced motion, contrast, timeline touch drag. In progress.
+- #9 Phase 3: fresh SD-card provisioning validation. Backlog (v1.0.0); deploying onto a working teslausb Pi stays the tested path.
+- #10 Phase 1a: drop root via an allowlisted sudo helper. Backlog (v1.0.0).
+- Phase 7 real-hardware acceptance lane (attach/detach, NAS loss CIFS and NFS, WiFi/power loss mid-archive, full storage, update rollback, 1200×600 viewport) is not automated.
+- `dashcam.css` still uses `gap:` on its grid layouts; the CSS guard exempts that file until they are reworked.
 
-**Tests:** 102 backend + 39 frontend = 141, all green. CI green on main (Node 22). Releases: v0.2.0 (sync/data-safety), v0.3.0 (auth + H2 playback + hardening).
-
-**Remaining = the "Deferred (supervised)" security items above + Phase 3 (fresh hardware) + Phase 6 (browser).** Also pending: music re-index after the user's multi-day share de-dupe (re-index prune verified correct).
+**Tests at the v0.4.0 merge:** 282 backend + 101 frontend = 383, all green.
 
 ---
 
@@ -185,6 +184,8 @@ Both reviews recommend generating one OpenAPI contract and shared/generated clie
 ---
 
 ## Phase 7 — Testing & release gate **[sol SOL-028, both recommend]**
+
+Status 2026-12-17 (#8): CI runs backend tests (incl. OpenAPI contract + snake_case + CSS guard), frontend tests + typecheck + build + 200 KB gzip guard, and `bash -n` on `deploy/*.sh`; README duplicate section and screenshot captions fixed. The hardware acceptance lane below is still manual.
 
 - Add CI: clean install + frontend type/build, backend unit/integration, **OpenAPI contract tests** (would have caught most of Phase 4), shell lint.
 - A casing/schema mutation should fail CI.

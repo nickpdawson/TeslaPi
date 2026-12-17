@@ -29,7 +29,9 @@ def test_session_token_roundtrip_and_expiry(db_path):
         assert await auth.verify_session_token(tok, now=now + 50)      # within ttl
         assert not await auth.verify_session_token(tok, now=now + 200)  # expired
         assert not await auth.verify_session_token(None, now=now)
-        assert not await auth.verify_session_token(tok[:-1] + "0", now=now + 50)  # tampered sig
+        # flip the last signature char; a fixed "0" was a no-op 1 time in 16
+        flipped = "1" if tok[-1] == "0" else "0"
+        assert not await auth.verify_session_token(tok[:-1] + flipped, now=now + 50)  # tampered sig
     asyncio.run(go())
 
 
