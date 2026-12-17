@@ -104,4 +104,31 @@ describe('Modal focus management (Phase 6b)', () => {
     expect(document.activeElement).toBe(opener);
     opener.remove();
   });
+
+  it('traps Tab on the card when pending leaves nothing focusable', async () => {
+    const outside = document.createElement('button');
+    document.body.appendChild(outside);
+    render(<Modal open onClose={() => {}} onConfirm={() => {}} title="Busy" pending>Working</Modal>);
+    await nextFrame();
+    const card = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    outside.focus();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(card);
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(card);
+    outside.remove();
+  });
+
+  it('does not throw or refocus when the opener was removed before close', async () => {
+    const opener = document.createElement('button');
+    document.body.appendChild(opener);
+    opener.focus();
+    const { rerender } = render(<Modal open onClose={() => {}} title="Gone">b</Modal>);
+    await nextFrame();
+    opener.remove();
+    const focusSpy = vi.spyOn(opener, 'focus');
+    expect(() => rerender(<Modal open={false} onClose={() => {}} title="Gone">b</Modal>)).not.toThrow();
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).not.toBe(opener);
+  });
 });

@@ -102,6 +102,11 @@ export function Timeline({ state, clips, onSeek, sentryTriggerTime }: TimelinePr
   // stops the page from scrolling under the finger.
   const handleTouchMove = useCallback((e: TouchEvent) => {
     if (!draggingRef.current) return;
+    // A second finger mid-scrub turns it into a pinch: stop scrubbing.
+    if (e.touches.length !== 1) {
+      draggingRef.current = false;
+      return;
+    }
     if (e.cancelable) e.preventDefault();
     seekFrom(e);
   }, [seekFrom]);
@@ -120,6 +125,8 @@ export function Timeline({ state, clips, onSeek, sentryTriggerTime }: TimelinePr
     else if (e.key === 'End') next = totalDuration;
     if (next !== null) {
       e.preventDefault();
+      // useDashcamPlayback also maps the arrows (10s skip) on document; don't double-seek.
+      e.stopPropagation();
       onSeek(next);
     }
   }, [state.currentTime, totalDuration, onSeek]);

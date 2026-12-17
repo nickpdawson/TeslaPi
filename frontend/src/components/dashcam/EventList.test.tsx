@@ -55,4 +55,42 @@ describe('EventList filters (Phase 6b a11y)', () => {
     fireEvent.click(getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
   });
+
+  it('Space on filter buttons, Retry and event rows does not reach document listeners', async () => {
+    get.mockRejectedValueOnce(new Error('NAS offline'));
+    const onDocKey = vi.fn();
+    document.addEventListener('keydown', onDocKey);
+    try {
+      const { findByRole, getByRole, container } = render(<EventList selectedId={null} onSelect={() => {}} />);
+      await findByRole('alert');
+      fireEvent.keyDown(getByRole('button', { name: 'Sentry' }), { key: ' ', code: 'Space' });
+      fireEvent.keyDown(getByRole('button', { name: 'Retry' }), { key: ' ', code: 'Space' });
+      expect(onDocKey).not.toHaveBeenCalled();
+      // Other keys still bubble.
+      fireEvent.keyDown(getByRole('button', { name: 'Sentry' }), { key: 'a' });
+      expect(onDocKey).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(container.querySelectorAll('.event-item')).toHaveLength(2));
+      const row = container.querySelector<HTMLElement>('.event-item')!;
+      fireEvent.keyDown(row, { key: ' ', code: 'Space' });
+      fireEvent.keyDown(row, { key: 'Enter' });
+      expect(onDocKey).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener('keydown', onDocKey);
+    }
+  });
+
+  it('hides the error and Retry while a retry is loading', async () => {
+    get.mockRejectedValueOnce(new Error('NAS offline'));
+    let resolveRetry: (v: DashcamEvent[]) => void = () => {};
+    get.mockImplementationOnce(() => new Promise((r) => { resolveRetry = r; }));
+    const { findByRole, getByRole, queryByRole } = render(<EventList selectedId={null} onSelect={() => {}} />);
+    await findByRole('alert');
+    fireEvent.click(getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(queryByRole('button', { name: 'Retry' })).toBeNull());
+    expect(queryByRole('alert')).toBeNull();
+    resolveRetry(events);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+  });
 });

@@ -93,6 +93,10 @@ export function DashcamViewer({ event }: DashcamViewerProps) {
               aria-pressed={cam === focusedCamera}
               class={`camera-selector-btn${cam === focusedCamera ? ' active' : ''}`}
               onClick={() => handleCameraFocus(cam)}
+              onKeyDown={(e) => {
+                // Native Space activation still happens; the document play/pause shortcut doesn't.
+                if (e.key === ' ' || e.key === 'Spacebar') e.stopPropagation();
+              }}
             >
               {CAMERA_LABELS[cam]}
             </button>

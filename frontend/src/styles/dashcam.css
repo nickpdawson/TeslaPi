@@ -77,13 +77,10 @@
   flex-wrap: wrap;
 }
 
-.event-filter-bar > * + * {
-  margin-left: var(--space-2);
-}
-
-/* Wrapped rows need vertical spacing; margins stand in for gap (Tesla Chromium). */
+/* Margins stand in for gap (Tesla Chromium). Right/bottom only, so a wrapped row
+   starts flush left instead of inheriting the previous item's left indent. */
 .event-filter-bar > * {
-  margin-bottom: var(--space-2);
+  margin: 0 var(--space-2) var(--space-2) 0;
 }
 
 .event-filter-btn {
@@ -593,7 +590,8 @@
 
 .layout-option.active {
   border-color: var(--color-accent);
-  background: var(--color-accent-glow);
+  /* background-color, not the shorthand: the shorthand resets background-clip. */
+  background-color: var(--color-accent-glow);
 }
 
 /* Layout option mini-grid thumbnails */
@@ -659,8 +657,9 @@
 
 .layout-option.lo-pip .lo-pip-small {
   position: absolute;
-  bottom: 2px;
-  right: 2px;
+  /* Inside the 10px/4px padding, so the inset sits on the thumbnail, not the border. */
+  bottom: 12px;
+  right: 6px;
   width: 10px;
   height: 6px;
   background: rgba(255, 255, 255, 0.4);
@@ -776,7 +775,9 @@
     grid-template-columns: none;
     grid-auto-flow: column;
     grid-auto-columns: minmax(110px, 40%);
+    grid-template-rows: 1fr;
     overflow-x: auto;
+    overflow-y: hidden;
     -webkit-overflow-scrolling: touch;
   }
 

@@ -104,4 +104,71 @@ describe('AddWiFiModal (Phase 6b: shared Modal, reset in effect)', () => {
     fireEvent.click(getByText('Cancel'));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('two clicks in the same tick call onAdd once', async () => {
+    const onAdd = vi.fn(() => new Promise<void>(() => {}));
+    const { container, getByText } = render(<AddWiFiModal open onClose={() => {}} onAdd={onAdd} />);
+    fireEvent.input(ssidInput(container), { target: { value: 'Home' } });
+    const btn = getByText('Test & Add');
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    await Promise.resolve();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it('cannot submit again during the 1.2s success delay; the button stays disabled', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const onAdd = vi.fn(async () => {});
+    const onClose = vi.fn();
+    const { container, getByText, getByRole } = render(<AddWiFiModal open onClose={onClose} onAdd={onAdd} />);
+    fireEvent.input(ssidInput(container), { target: { value: 'Home' } });
+    fireEvent.click(getByText('Test & Add'));
+    await waitFor(() => expect(getByText('Successfully added Home')).toBeTruthy());
+    const confirm = getByRole('button', { name: 'Test & Add' }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    // jsdom dispatches clicks to disabled buttons; the handler guard must still hold.
+    fireEvent.click(confirm);
+    await Promise.resolve();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1300);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closing and reopening mid-request drops the result and never auto-closes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let finish: () => void = () => {};
+    const onAdd = vi.fn(() => new Promise<void>((r) => { finish = r; }));
+    const onClose = vi.fn();
+    const { container, getByText, rerender, queryByText } = render(
+      <AddWiFiModal open onClose={onClose} onAdd={onAdd} />,
+    );
+    fireEvent.input(ssidInput(container), { target: { value: 'Home' } });
+    fireEvent.click(getByText('Test & Add'));
+    rerender(<AddWiFiModal open={false} onClose={onClose} onAdd={onAdd} />);
+    rerender(<AddWiFiModal open onClose={onClose} onAdd={onAdd} />);
+    finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(2000);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(queryByText('Successfully added Home')).toBeNull();
+    // The reopened form is usable.
+    await waitFor(() => expect((getByText('Test & Add') as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it('unmounting mid-request never calls onClose', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let finish: () => void = () => {};
+    const onAdd = vi.fn(() => new Promise<void>((r) => { finish = r; }));
+    const onClose = vi.fn();
+    const { container, getByText, unmount } = render(<AddWiFiModal open onClose={onClose} onAdd={onAdd} />);
+    fireEvent.input(ssidInput(container), { target: { value: 'Home' } });
+    fireEvent.click(getByText('Test & Add'));
+    unmount();
+    finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(2000);
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

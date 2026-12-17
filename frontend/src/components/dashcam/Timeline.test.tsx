@@ -88,4 +88,30 @@ describe('Timeline touch scrubbing (fable M-F8)', () => {
     fireEvent.keyDown(slider, { key: 'End' });
     expect(onSeek.mock.calls.map((c) => c[0])).toEqual([5, 120]);
   });
+
+  it('a second finger mid-scrub cancels the scrub', () => {
+    const { onSeek, slider } = setup();
+    fireEvent.touchStart(slider, { touches: [{ clientX: 150 }] });
+    fireEvent.touchMove(slider, { touches: [{ clientX: 200 }, { clientX: 260 }] });
+    // Lifting back to one finger does not resume: the drag ended.
+    fireEvent.touchMove(slider, { touches: [{ clientX: 250 }] });
+    expect(onSeek.mock.calls.map((c) => c[0])).toEqual([30]);
+  });
+
+  it('handled arrow keys do not reach the document playback shortcuts', () => {
+    const { onSeek, slider } = setup();
+    const onDocKey = vi.fn();
+    document.addEventListener('keydown', onDocKey);
+    try {
+      fireEvent.keyDown(slider, { key: 'ArrowRight', code: 'ArrowRight' });
+      fireEvent.keyDown(slider, { key: 'ArrowLeft', code: 'ArrowLeft' });
+      expect(onDocKey).not.toHaveBeenCalled();
+      expect(onSeek).toHaveBeenCalledTimes(2);
+      // Keys the slider ignores still bubble (Space -> play/pause).
+      fireEvent.keyDown(slider, { key: ' ', code: 'Space' });
+      expect(onDocKey).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener('keydown', onDocKey);
+    }
+  });
 });

@@ -92,3 +92,18 @@ describe('StatusHero ring animation + label fit (Phase 6b, SOL-027)', () => {
     expect(getByRole('status').textContent).toBe('All Systems Go');
   });
 });
+
+describe('StatusHero connecting state (L3)', () => {
+  const connecting = 'connecting' as unknown as TeslaPiStatus['state'];
+  it('labels connecting explicitly instead of falling through to Ready', () => {
+    expect(getRingLabel(status(connecting))).toBe('Connecting...');
+    expect(getRingShortLabel(status(connecting))).toBe('Connecting');
+  });
+
+  it('draws the ring in the accent colour', () => {
+    const { container } = render(h(StatusHero, { status: fullStatus(connecting) }));
+    const arc = container.querySelector('.status-ring__arc') as HTMLElement;
+    expect(arc.style.borderTopColor).toBe('var(--color-accent)');
+    expect((container.querySelector('.status-ring__label') as HTMLElement).textContent).toBe('Connecting');
+  });
+});

@@ -23,12 +23,15 @@ function getRingColor(status: TeslaPiStatus): string {
   if (status.state === 'error') return 'var(--color-error)';
   if (status.state === 'offline' || status.archive.status === 'unreachable') return 'var(--color-warning)';
   if (status.state === 'archiving' || status.state === 'syncing') return 'var(--color-accent)';
+  // 'connecting' is not a SystemState yet; handled so the ring is right when the backend sends it.
+  if ((status.state as string) === 'connecting') return 'var(--color-accent)';
   return 'var(--color-success)';  // connected / idle
 }
 
 // Full status sentence shown beside the ring (and read by screen readers).
 export function getRingLabel(status: TeslaPiStatus): string {
-  switch (status.state) {
+  switch (status.state as string) {
+    case 'connecting': return 'Connecting...';
     case 'archiving': return 'Archiving';
     case 'syncing': return 'Syncing';
     case 'error': return 'Error';
@@ -43,7 +46,8 @@ export function getRingLabel(status: TeslaPiStatus): string {
 // One short word that fits on a single line inside the ring (SOL-027: "All Systems
 // Go" wrapped to three lines in the 100px ring). The full label sits beside it.
 export function getRingShortLabel(status: TeslaPiStatus): string {
-  switch (status.state) {
+  switch (status.state as string) {
+    case 'connecting': return 'Connecting';
     case 'archiving': return 'Archiving';
     case 'syncing': return 'Syncing';
     case 'error': return 'Error';
