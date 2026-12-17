@@ -513,6 +513,13 @@ async def serve_video(request: Request, path: str):
         if candidate is not None and candidate.is_file():
             file_resolved = candidate
 
+    # The live cam image is mounted read-write during a purge; an open file there
+    # would make the unmount fail and leave the car without its drives.
+    if file_resolved is None and dashcam_archive.purge_active["running"]:
+        raise HTTPException(
+            status_code=409, detail="Dashcam space is being freed; try again in a minute",
+        )
+
     if file_resolved is None and TESLACAM_ROOT.exists():
         candidate = _resolve_media_file(TESLACAM_ROOT, path)
         if candidate is not None and candidate.is_file():
@@ -540,8 +547,11 @@ async def serve_video(request: Request, path: str):
         end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
         end = min(end, file_size - 1)
 
-        if start >= file_size:
-            raise HTTPException(status_code=416, detail="Range not satisfiable")
+        if start >= file_size or end < start:
+            raise HTTPException(
+                status_code=416, detail="Range not satisfiable",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
 
         chunk_size = end - start + 1
 

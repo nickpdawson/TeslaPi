@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 
 from backend.config import settings
 from backend.models.schemas import DriveInfo, GadgetStatus, GadgetToggleRequest
-from backend.services import script_runner
+from backend.services import dashcam_archive, script_runner
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/gadget")
@@ -17,6 +17,8 @@ router = APIRouter(prefix="/gadget")
 # so /gadget/toggle failed 100% on a real device — unify on the installed scripts.
 GADGET_ENABLE = "/opt/teslapi/deploy/teslapi-gadget-enable.sh"
 GADGET_DISABLE = "/opt/teslapi/deploy/teslapi-gadget-disable.sh"
+PURGE_BUSY = "Dashcam space is being freed; try again in a minute"
+GADGET_BUSY = "The USB drives are being written; try again in a minute"
 
 
 @router.get("/status", response_model=GadgetStatus)
@@ -61,6 +63,13 @@ async def get_gadget_status() -> GadgetStatus:
 @router.post("/toggle", response_model=GadgetStatus)
 async def toggle_gadget(request: GadgetToggleRequest) -> GadgetStatus:
     """Enable or disable the USB gadget."""
+    # The purge holds cam_disk.bin read-write with the gadget down; enabling now would
+    # give the car a drive the host is writing. The lock covers the lock-chime write
+    # and the purge's own gadget-down window.
+    if dashcam_archive.purge_active["running"]:
+        raise HTTPException(status_code=409, detail=PURGE_BUSY)
+    if dashcam_archive.gadget_lock.locked():
+        raise HTTPException(status_code=409, detail=GADGET_BUSY)
     if settings.dev_mode:
         return GadgetStatus(
             enabled=request.enabled,
@@ -72,7 +81,8 @@ async def toggle_gadget(request: GadgetToggleRequest) -> GadgetStatus:
     action = "enable" if request.enabled else "disable"
 
     logger.info("Toggling USB gadget: %s", action)
-    result = await script_runner.run("bash", [script], timeout=30)
+    async with dashcam_archive.gadget_lock:
+        result = await script_runner.run("bash", [script], timeout=30)
 
     if result.returncode != 0:
         logger.error("Failed to %s gadget: %s", action, result.stderr)

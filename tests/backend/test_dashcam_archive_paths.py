@@ -81,3 +81,61 @@ def test_encrypted_clips_land_in_their_own_tree_on_the_share():
     assert d == f"{da.ARCHIVE_MOUNT}/EncryptedClips/SentryClips/evt"
     assert da.is_encrypted_type("EncryptedClips/SavedClips")
     assert not da.is_encrypted_type("SavedClips")
+
+
+# --- M1: a clip archived mid-write is re-archived once the car finishes it ----------
+
+def _record(db_path, size, clip="2026-10-23_18-58-04-front.mp4"):
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO dashcam_archived_clips (event_type, event_dir, clip_file, size_bytes) "
+        "VALUES (?,?,?,?)",
+        ("EncryptedClips/SentryClips", "2026-10-23_18-58-04", clip, size),
+    )
+    con.commit()
+    con.close()
+
+
+def test_clip_that_grew_after_archiving_is_rediscovered(tmp_path, db_path, client, monkeypatch):
+    _make_cam(tmp_path)                      # front.mp4 is 10 bytes on the cam
+    monkeypatch.setattr(da, "CAM_MOUNT", str(tmp_path))
+    _record(db_path, 4)                      # rsync caught it at 4 bytes
+    _record(db_path, 2, clip="event.json")   # unchanged
+    found = asyncio.run(da._discover_unarchived(db_path))
+    assert [(c["clip_file"], c["size_bytes"]) for c in found] == [
+        ("2026-10-23_18-58-04-front.mp4", 10),
+    ]
+
+
+def test_clip_with_matching_size_is_not_rearchived(tmp_path, db_path, client, monkeypatch):
+    _make_cam(tmp_path)
+    monkeypatch.setattr(da, "CAM_MOUNT", str(tmp_path))
+    _record(db_path, 10)
+    _record(db_path, 2, clip="event.json")
+    assert asyncio.run(da._discover_unarchived(db_path)) == []
+
+
+def test_rearchive_updates_the_recorded_size(tmp_path, db_path, client):
+    _record(db_path, 4)
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE dashcam_archived_clips SET archived_at = '2000-01-01 00:00:00'")
+    con.commit()
+    clip = {"event_type": "EncryptedClips/SentryClips", "event_dir": "2026-10-23_18-58-04",
+            "clip_file": "2026-10-23_18-58-04-front.mp4", "size_bytes": 10}
+    asyncio.run(da._record_archived(db_path, clip, 7))
+    rows = con.execute(
+        "SELECT size_bytes, archive_job_id, archived_at FROM dashcam_archived_clips"
+    ).fetchall()
+    con.close()
+    assert len(rows) == 1
+    size, job, at = rows[0]
+    assert (size, job) == (10, 7)
+    assert not at.startswith("2000")
+
+
+def test_record_archived_inserts_new_rows(tmp_path, db_path, client):
+    clip = {"event_type": "SavedClips", "event_dir": "e", "clip_file": "f.mp4", "size_bytes": 3}
+    asyncio.run(da._record_archived(db_path, clip, 1))
+    con = sqlite3.connect(db_path)
+    assert con.execute("SELECT size_bytes FROM dashcam_archived_clips").fetchall() == [(3,)]
+    con.close()
