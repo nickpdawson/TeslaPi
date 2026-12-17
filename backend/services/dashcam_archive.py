@@ -303,16 +303,7 @@ async def _run_archive(job_id: int, delete_after: bool) -> None:
                     bytes_copied += clip["size_bytes"]
 
                     # Record in DB (only verified copies)
-                    async with database.connect(db_path) as db:
-                        await db.execute("PRAGMA journal_mode=WAL")
-                        await db.execute(
-                            """INSERT OR IGNORE INTO dashcam_archived_clips
-                               (event_type, event_dir, clip_file, size_bytes, archive_job_id)
-                               VALUES (?, ?, ?, ?, ?)""",
-                            (clip["event_type"], clip["event_dir"],
-                             clip["clip_file"], clip["size_bytes"], job_id),
-                        )
-                        await db.commit()
+                    await _record_archived(db_path, clip, job_id)
 
                     # Deletion from the cam is intentionally NOT done here — the cam is
                     # mounted read-only and deleting from a live cam image is unsafe.
@@ -427,6 +418,24 @@ async def _run_archive_dev(job_id: int, db_path: str) -> None:
     _active_archive["job_id"] = None
 
 
+async def _record_archived(db_path: str, clip: dict, job_id: int | None) -> None:
+    """Record a verified copy. A re-archived clip (it grew after a partial copy)
+    replaces its old row's size, job and time."""
+    async with database.connect(db_path) as db:
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute(
+            """INSERT INTO dashcam_archived_clips
+               (event_type, event_dir, clip_file, size_bytes, archive_job_id)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(event_type, event_dir, clip_file) DO UPDATE SET
+                 size_bytes = excluded.size_bytes,
+                 archive_job_id = excluded.archive_job_id,
+                 archived_at = CURRENT_TIMESTAMP""",
+            (clip["event_type"], clip["event_dir"], clip["clip_file"], clip["size_bytes"], job_id),
+        )
+        await db.commit()
+
+
 async def _discover_unarchived(db_path: str) -> list[dict]:
     """Scan cam dirs and check DB for already archived clips.
 
@@ -437,11 +446,14 @@ async def _discover_unarchived(db_path: str) -> list[dict]:
 
     # One query for everything already archived, instead of a connection per file:
     # with 23k+ archived clips the per-file lookups held the DB for most of a run.
+    # The recorded size catches a clip the car was still writing when it was archived:
+    # rsync copied a partial file, the car finished it, and a name-only check would
+    # skip it forever (truncated NAS copy, event never purgeable).
     async with database.connect(db_path) as db:
         async with db.execute(
-            "SELECT event_type, event_dir, clip_file FROM dashcam_archived_clips"
+            "SELECT event_type, event_dir, clip_file, size_bytes FROM dashcam_archived_clips"
         ) as cursor:
-            archived = {tuple(row) async for row in cursor}
+            archived = {(r[0], r[1], r[2]): r[3] async for r in cursor}
 
     for event_type in ARCHIVE_DIRS:
         base = os.path.join(CAM_MOUNT, "TeslaCam", event_type)
@@ -457,13 +469,19 @@ async def _discover_unarchived(db_path: str) -> list[dict]:
                 clip_path = os.path.join(event_path, clip_file)
                 if not os.path.isfile(clip_path):
                     continue
-                if (event_type, event_dir, clip_file) in archived:
-                    continue
-
                 try:
                     size = os.path.getsize(clip_path)
                 except OSError:
                     size = 0
+
+                recorded = archived.get((event_type, event_dir, clip_file))
+                if recorded is not None and recorded == size:
+                    continue
+                if recorded is not None:
+                    logger.info(
+                        "Archive: %s/%s/%s changed size since it was archived (%s -> %d); re-archiving",
+                        event_type, event_dir, clip_file, recorded, size,
+                    )
 
                 unarchived.append({
                     "event_type": event_type,
