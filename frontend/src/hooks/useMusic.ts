@@ -42,6 +42,7 @@ export function useMusic() {
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const indexPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // --- Library ---
 
@@ -296,10 +297,14 @@ export function useMusic() {
 
   const pollIndexingStatus = useCallback(async () => {
     try {
+      if (indexPollRef.current) {
+        clearTimeout(indexPollRef.current);
+        indexPollRef.current = null;
+      }
       const data = await get<MusicIndexingStatus>('/music/library/index/status');
       setIndexingStatus(data);
       if (data.active) {
-        setTimeout(pollIndexingStatus, 1000);
+        indexPollRef.current = setTimeout(pollIndexingStatus, 1000);
       } else {
         // Indexing done — refresh stats
         fetchStats();
@@ -327,7 +332,9 @@ export function useMusic() {
       startSyncPolling();
       return data;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start sync');
+      const msg = err instanceof Error ? err.message : 'Failed to start sync';
+      setError(msg);
+      addNotification('error', msg);
       return null;
     }
   }, []);
@@ -381,7 +388,9 @@ export function useMusic() {
       await del('/music/sync');
       await fetchSyncStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to cancel sync');
+      const msg = err instanceof Error ? err.message : 'Failed to cancel sync';
+      setError(msg);
+      addNotification('error', msg);
     }
   }, [fetchSyncStatus]);
 
@@ -390,8 +399,11 @@ export function useMusic() {
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       if (syncPollRef.current) clearTimeout(syncPollRef.current);
+      if (indexPollRef.current) clearTimeout(indexPollRef.current);
     };
   }, []);
+
+  const clearError = useCallback(() => setError(null), []);
 
   return {
     // State
@@ -433,5 +445,6 @@ export function useMusic() {
     cancelSync,
     fetchLocalMusic,
     deleteLocalMusic,
+    clearError,
   };
 }

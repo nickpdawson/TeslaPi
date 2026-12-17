@@ -97,7 +97,7 @@ export function SyncProgress({ job, onCancel }: SyncProgressProps) {
               {job.error_message || 'Some files could not be copied; they will retry on the next sync.'}
             </div>
             <div class="text-xs text-muted" style={{ marginTop: 'var(--space-1)' }}>
-              {job.files_copied.toLocaleString()} files copied ({formatBytes(job.bytes_copied)})
+              {job.files_copied.toLocaleString()} of {job.files_total.toLocaleString()} files copied ({formatBytes(job.bytes_copied)})
             </div>
           </div>
         </div>
@@ -110,6 +110,9 @@ export function SyncProgress({ job, onCancel }: SyncProgressProps) {
             <div class="font-semibold" style={{ color: 'var(--color-error)' }}>Sync Failed</div>
             <div class="text-sm text-secondary">
               {job.error_message || 'Unknown error'}
+            </div>
+            <div class="text-xs text-muted" style={{ marginTop: 'var(--space-1)' }}>
+              {job.files_copied.toLocaleString()} of {job.files_total.toLocaleString()} files copied
             </div>
           </div>
         </div>

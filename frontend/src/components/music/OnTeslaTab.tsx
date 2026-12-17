@@ -9,6 +9,7 @@ interface OnTeslaTabProps {
   localMusicLoading: boolean;
   syncJob: MusicSyncJob | null;
   syncActive: boolean;
+  indexingActive?: boolean;
   onFetchLocalMusic: () => Promise<unknown>;
   onDeleteLocalMusic: (path: string) => Promise<boolean>;
   onStartFullSync: () => Promise<unknown>;
@@ -146,6 +147,33 @@ function AlbumRow({ album }: { album: LocalMusicAlbum }) {
   );
 }
 
+function formatWhen(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+}
+
+// The footer used to say "Idle" no matter how the last job ended, which hid
+// hundreds of partial runs on a live Pi. Report the last outcome instead.
+function lastSyncLabel(job: MusicSyncJob | null): string {
+  if (!job) return 'Sync Status: Idle';
+  const when = formatWhen(job.completed_at ?? job.started_at ?? job.created_at);
+  const suffix = when ? ` (${when})` : '';
+  const counts = `${job.files_copied.toLocaleString()} of ${job.files_total.toLocaleString()} files`;
+  switch (job.status) {
+    case 'completed':
+      return `Last sync: Complete${suffix}, ${job.files_copied.toLocaleString()} files`;
+    case 'partial':
+      return `Last sync: Incomplete${suffix}, ${counts} copied`;
+    case 'failed':
+      return `Last sync: Failed${suffix}`;
+    case 'cancelled':
+      return `Last sync: Cancelled${suffix}, ${counts} copied`;
+    default:
+      return 'Sync Status: Idle';
+  }
+}
+
 // Last-resort capacity only if the backend didn't report the real image size
 // (older backend / image unreadable). The real value comes from localMusic.capacity_bytes.
 const MUSIC_IMAGE_CAPACITY_FALLBACK = 1.7 * 1024 * 1024 * 1024 * 1024;
@@ -155,6 +183,7 @@ export function OnTeslaTab({
   localMusicLoading,
   syncJob,
   syncActive,
+  indexingActive = false,
   onFetchLocalMusic,
   onDeleteLocalMusic,
   onStartFullSync,
@@ -183,6 +212,11 @@ export function OnTeslaTab({
     ? localMusic.capacity_bytes
     : MUSIC_IMAGE_CAPACITY_FALLBACK;
   const usedRatio = capacity > 0 ? usedBytes / capacity : 0;
+  const syncBlocked = syncActive || indexingActive;
+  const showSyncCard = syncJob !== null && (
+    syncJob.status === 'running' || syncJob.status === 'pending' ||
+    syncJob.status === 'partial' || syncJob.status === 'failed'
+  );
 
   return (
     <div class="on-tesla">
@@ -203,7 +237,7 @@ export function OnTeslaTab({
         <button
           class="btn btn--primary btn--sm"
           onClick={onStartFullSync}
-          disabled={syncActive}
+          disabled={syncBlocked}
         >
           <SyncIcon />
           <span style={{ marginLeft: 'var(--space-1)' }}>Sync Everything</span>
@@ -211,14 +245,17 @@ export function OnTeslaTab({
         <button
           class="btn btn--ghost btn--sm"
           onClick={onStartNewSync}
-          disabled={syncActive}
+          disabled={syncBlocked}
         >
           Sync New
         </button>
       </div>
+      {indexingActive && !syncActive && (
+        <p class="on-tesla__hint text-xs text-muted">Sync is paused until library indexing finishes.</p>
+      )}
 
       {/* Sync progress inline */}
-      {syncJob && (syncJob.status === 'running' || syncJob.status === 'pending') && (
+      {showSyncCard && syncJob && (
         <div class="on-tesla__sync-status">
           <SyncProgress job={syncJob} onCancel={onCancelSync} />
         </div>
@@ -293,7 +330,7 @@ export function OnTeslaTab({
       {/* Sync status footer */}
       {!syncActive && (
         <div class="on-tesla__footer text-xs text-muted">
-          Sync Status: Idle
+          {lastSyncLabel(syncJob)}
         </div>
       )}
 

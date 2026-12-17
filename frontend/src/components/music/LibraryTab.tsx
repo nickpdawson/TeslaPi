@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'preact/hooks';
+import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { get, post } from '../../api/client';
 import { SyncProgress } from './SyncProgress';
 import type { MusicSyncJob } from '../../api/types';
@@ -15,6 +15,7 @@ interface LibraryTabProps {
   syncActive: boolean;
   onCancelSync: () => void;
   onFetchLocalMusic: () => Promise<unknown>;
+  onStartSyncPolling?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -24,7 +25,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
 }
 
-export function LibraryTab({ syncJob, syncActive, onCancelSync, onFetchLocalMusic }: LibraryTabProps) {
+export function LibraryTab({
+  syncJob,
+  syncActive,
+  onCancelSync,
+  onFetchLocalMusic,
+  onStartSyncPolling,
+}: LibraryTabProps) {
   const [items, setItems] = useState<BrowseItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -35,6 +42,8 @@ export function LibraryTab({ syncJob, syncActive, onCancelSync, onFetchLocalMusi
   const [breadcrumbs, setBreadcrumbs] = useState<{ name: string; path: string }[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [offset, setOffset] = useState(0);
+  // Suppresses the filter effect's re-fetch while a navigation clears the filter.
+  const navigatingRef = useRef(false);
 
   const fetchItems = useCallback(async (path: string, append = false, search = '') => {
     setLoading(true);
@@ -90,7 +99,6 @@ export function LibraryTab({ syncJob, syncActive, onCancelSync, onFetchLocalMusi
     return () => clearTimeout(timer);
   }, [filter]);
 
-  const navigatingRef = { current: false };
   const handleNavigate = (path: string) => {
     navigatingRef.current = true;
     setFilter('');
@@ -126,10 +134,14 @@ export function LibraryTab({ syncJob, syncActive, onCancelSync, onFetchLocalMusi
     if (selected.size === 0) return;
     setSyncing(true);
     try {
-      const paths = Array.from(selected).map(p => p.replace(/^\//, ''));
+      // music_files.path is stored with a leading '/', so keep it.
+      const paths = Array.from(selected).map(p => (p.startsWith('/') ? p : '/' + p));
       await post('/music/sync', { mode: 'selected', paths });
-      // Refresh local music after sync completes
-      setTimeout(() => onFetchLocalMusic(), 5000);
+      if (onStartSyncPolling) {
+        onStartSyncPolling();
+      } else {
+        setTimeout(() => onFetchLocalMusic(), 5000);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to start sync');
     } finally {

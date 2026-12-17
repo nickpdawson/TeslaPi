@@ -27,7 +27,10 @@
 .music-page__header-actions {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+}
+
+.music-page__header-actions > * + * {
+  margin-left: var(--space-2);
 }
 
 .music-page__indexing-banner {
@@ -40,20 +43,121 @@
   font-size: var(--text-sm);
 }
 
+.music-page__indexing-label {
+  margin-right: var(--space-2);
+  color: var(--color-accent);
+}
+
+/* Shown when the last index run failed or stopped early. */
+.music-page__index-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: var(--space-3);
+  margin-bottom: var(--space-3);
+  background: var(--color-warning-glow);
+  border: 1px solid var(--color-warning);
+  border-radius: var(--radius-md);
+  color: var(--color-warning);
+}
+
+.music-page__index-warning--error {
+  background: var(--color-error-glow);
+  border-color: var(--color-error);
+  color: var(--color-error);
+}
+
+.music-page__index-warning-text {
+  flex: 1;
+  min-width: 0;
+  margin-right: var(--space-3);
+}
+
+.music-page__index-warning .btn {
+  min-height: 44px;
+  margin-top: var(--space-2);
+}
+
+.music-page__index-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+
+.music-page__index-summary > * {
+  margin-right: var(--space-2);
+}
+
+.music-page__badge {
+  display: inline-block;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-full);
+  font-weight: 600;
+}
+
+.music-page__badge--warning {
+  background: var(--color-warning-glow);
+  color: var(--color-warning);
+}
+
+.music-page__error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+  background: var(--color-error-glow);
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius-md);
+  color: var(--color-error);
+}
+
+.music-page__error-text {
+  flex: 1;
+  min-width: 0;
+  margin-right: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.music-page__error-dismiss {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--color-error);
+  font-size: var(--text-xl, 1.25rem);
+  cursor: pointer;
+}
+
+.on-tesla__hint {
+  padding: 0 var(--space-4) var(--space-2);
+}
+
 /* --- Tab Selector (2 tabs) --- */
 
 .music-page__tab-selector {
   display: flex;
-  gap: var(--space-1);
   padding: var(--space-1);
   background: var(--color-bg-raised);
   border-radius: var(--radius-md);
 }
 
+.music-page__tab-selector > * + * {
+  margin-left: var(--space-1);
+}
+
 .music-page__tab-btn {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
   padding: var(--space-2) var(--space-4);
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
@@ -67,6 +171,10 @@
   min-width: auto;
   flex: 1;
   justify-content: center;
+}
+
+.music-page__tab-btn > * + * {
+  margin-left: var(--space-2);
 }
 
 .music-page__tab-btn:hover {
@@ -114,9 +222,14 @@
 
 .on-tesla__actions {
   display: flex;
-  gap: var(--space-2);
-  padding: 0 var(--space-4) var(--space-4);
+  padding: 0 var(--space-4) var(--space-2);
   flex-wrap: wrap;
+}
+
+/* No CSS gap in the Tesla browser: space wrapped items with margins. */
+.on-tesla__actions > * {
+  margin-right: var(--space-2);
+  margin-bottom: var(--space-2);
 }
 
 .on-tesla__sync-status {
@@ -189,7 +302,6 @@
   align-items: center;
   flex: 1;
   min-width: 0;
-  gap: var(--space-2);
   padding: var(--space-2) var(--space-1);
   background: none;
   border: none;
@@ -198,6 +310,10 @@
   text-align: left;
   min-height: auto;
   min-width: auto;
+}
+
+.on-tesla__artist-name-btn > * + * {
+  margin-left: var(--space-2);
 }
 
 .on-tesla__artist-name {
@@ -248,7 +364,6 @@
   min-height: 40px;
   padding: 0 var(--space-3);
   padding-left: calc(var(--space-3) + 32px);
-  gap: var(--space-2);
   background: none;
   border: none;
   color: var(--color-text);
@@ -258,6 +373,10 @@
   transition: background var(--transition-fast);
   min-height: auto;
   min-width: auto;
+}
+
+.on-tesla__album-row > * + * {
+  margin-left: var(--space-2);
 }
 
 .on-tesla__album-row:hover {
@@ -401,7 +520,6 @@
   align-items: center;
   flex: 1;
   min-width: 0;
-  gap: var(--space-2);
   padding: var(--space-2) var(--space-1);
   background: none;
   border: none;
@@ -410,6 +528,10 @@
   text-align: left;
   min-height: auto;
   min-width: auto;
+}
+
+.library-tab__artist-info > * + * {
+  margin-left: var(--space-2);
 }
 
 .library-tab__artist-name {
@@ -510,8 +632,11 @@
 .library-tab__selection-actions {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
   flex-shrink: 0;
+}
+
+.library-tab__selection-actions > * + * {
+  margin-left: var(--space-2);
 }
 
 /* --- Search Bar (kept from previous) --- */
@@ -927,11 +1052,16 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-1);
   padding: var(--space-3) var(--space-4);
   font-size: var(--text-sm);
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
+}
+
+/* No CSS gap in the Tesla browser: space wrapped items with margins. */
+.browse-mode__breadcrumb > * {
+  margin-right: var(--space-1);
+  margin-bottom: var(--space-1);
 }
 
 .browse-mode__breadcrumb-sep {
@@ -1071,8 +1201,11 @@
 .random-mode__row {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
   margin-bottom: var(--space-3);
+}
+
+.random-mode__row > * + * {
+  margin-left: var(--space-3);
 }
 
 .random-mode__row:last-child {
@@ -1088,10 +1221,13 @@
 
 .random-mode__toggle-group {
   display: flex;
-  gap: var(--space-1);
   padding: var(--space-1);
   background: var(--color-bg-raised);
   border-radius: var(--radius-sm);
+}
+
+.random-mode__toggle-group > * + * {
+  margin-left: var(--space-1);
 }
 
 .random-mode__toggle {
@@ -1211,17 +1347,23 @@
 .recent-mode__controls {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
   flex-shrink: 0;
   margin-bottom: var(--space-4);
 }
 
+.recent-mode__controls > * + * {
+  margin-left: var(--space-2);
+}
+
 .recent-mode__toggle-group {
   display: flex;
-  gap: var(--space-1);
   padding: var(--space-1);
   background: var(--color-bg-raised);
   border-radius: var(--radius-sm);
+}
+
+.recent-mode__toggle-group > * + * {
+  margin-left: var(--space-1);
 }
 
 .recent-mode__toggle {
@@ -1331,7 +1473,11 @@
 
   .library-tab__selection-bar {
     flex-direction: column;
-    gap: var(--space-2);
+  }
+
+  .library-tab__selection-bar > * + * {
+    margin-left: 0;
+    margin-top: var(--space-2);
   }
 
   .library-tab__selection-actions {
