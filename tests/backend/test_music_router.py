@@ -159,3 +159,104 @@ def test_run_index_keeps_mount_fresh_during_index(monkeypatch):
     before = time.time()
     asyncio.run(music._run_index("/mnt/music_share"))
     assert observed and observed[0] >= before
+
+
+def test_schedule_unmount_rechecks_after_is_mounted(monkeypatch):
+    # is_mounted awaits; an index can start in that window. The unmount must be
+    # skipped if it did, or the share vanishes under the new index.
+    import asyncio
+    from backend.routers import music
+    from backend.services import music_index, share_browser
+
+    status = {"active": False}
+    unmounted = []
+
+    def on_tick(n):
+        if n == 3:
+            raise asyncio.CancelledError
+
+    fake_sleep, _ = _fake_sleep_factory(on_tick)
+    monkeypatch.setattr(music.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(music_index, "get_indexing_status", lambda: dict(status))
+    monkeypatch.setattr(music.music_sync, "_active_sync", {"job_id": None})
+
+    async def is_mounted(_mp):
+        status["active"] = True  # indexing starts while this await is pending
+        return True
+
+    async def unmount(mp):
+        unmounted.append(mp)
+
+    monkeypatch.setattr(share_browser, "is_mounted", is_mounted)
+    monkeypatch.setattr(share_browser, "unmount_share", unmount)
+    music._last_mount_access = 0
+    try:
+        asyncio.run(music._schedule_unmount())
+    except asyncio.CancelledError:
+        pass
+    assert unmounted == []
+
+
+def _delete_env(monkeypatch):
+    """Run delete_local_music's real path with every external command recorded."""
+    from backend.config import settings
+    from backend.routers import music
+    from backend.services import script_runner
+
+    monkeypatch.setattr(settings, "dev_mode", False)
+    monkeypatch.setattr(music.music_sync, "_active_sync", {"job_id": None})
+    monkeypatch.setattr(music.dashcam_archive, "purge_active", {"running": False})
+    calls = []
+
+    class Result:
+        returncode = 0
+        stderr = ""
+
+    async def run(cmd, args, timeout=None):
+        calls.append((cmd, list(args)))
+        return Result()
+
+    monkeypatch.setattr(script_runner, "run", run)
+    return music, calls
+
+
+def test_delete_local_music_refuses_during_cam_purge(monkeypatch):
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+
+    music, calls = _delete_env(monkeypatch)
+    music.dashcam_archive.purge_active["running"] = True
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(music.delete_local_music(music.DeleteLocalRequest(path="Music/A")))
+    assert exc.value.status_code == 409
+    assert "Dashcam space is being freed" in exc.value.detail
+    assert calls == []  # gadget never touched
+
+
+def test_delete_local_music_leaves_gadget_off_if_purge_starts(monkeypatch):
+    # A purge that starts while delete waits for the image lock owns the gadget;
+    # delete must not re-enable it during the purge's read-write window.
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+
+    music, calls = _delete_env(monkeypatch)
+    from backend.services import script_runner
+    recorder = script_runner.run
+
+    async def run(cmd, args, timeout=None):
+        result = await recorder(cmd, args, timeout=timeout)
+        if list(args) == [music.music_sync.GADGET_DISABLE]:
+            music.dashcam_archive.purge_active["running"] = True
+        return result
+
+    monkeypatch.setattr(script_runner, "run", run)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(music.delete_local_music(music.DeleteLocalRequest(path="Music/A")))
+    assert exc.value.status_code == 409
+    assert ("bash", [music.music_sync.GADGET_DISABLE]) in calls
+    assert ("bash", [music.music_sync.GADGET_ENABLE]) not in calls
+    assert not any(c[0] == "mount" for c in calls)

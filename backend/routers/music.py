@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from backend.config import settings
 from backend import database
-from backend.services import music_index, music_sync, share_browser
+from backend.services import dashcam_archive, music_index, music_sync, share_browser
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/music")
@@ -43,6 +43,8 @@ _mount_lock = asyncio.Lock()
 _last_mount_access: float = 0
 _unmount_task: Optional[asyncio.Task] = None
 MOUNT_IDLE_TIMEOUT = 300  # 5 minutes
+
+PURGE_BUSY_DETAIL = "Dashcam space is being freed; try again in a minute"
 
 
 class SyncRequest(BaseModel):
@@ -131,6 +133,12 @@ async def _schedule_unmount() -> None:
             continue
         if _should_unmount_idle(elapsed, sync_active, indexing_active):
             if await share_browser.is_mounted(MUSIC_SHARE_MOUNT):
+                # A sync or index can start while is_mounted awaits; check again
+                # with no await between the check and the unmount.
+                if (music_sync._active_sync.get("job_id") is not None
+                        or music_index.get_indexing_status().get("active", False)):
+                    _last_mount_access = time.time()
+                    continue
                 logger.info("Unmounting idle music share after %.0fs", elapsed)
                 await share_browser.unmount_share(MUSIC_SHARE_MOUNT)
             break
@@ -600,6 +608,10 @@ async def delete_local_music(req: DeleteLocalRequest) -> dict:
             status_code=409,
             detail="A music sync is in progress. Try again once it finishes.",
         )
+    # cam_purge holds the gadget off while it mounts the cam image read-write. Our
+    # gadget re-enable at the end would present that image to the car mid-purge.
+    if dashcam_archive.purge_active["running"]:
+        raise HTTPException(status_code=409, detail=PURGE_BUSY_DETAIL)
 
     # Step 1: Disable gadget (required to mount the image read-write)
     result = await script_runner.run(
@@ -611,15 +623,22 @@ async def delete_local_music(req: DeleteLocalRequest) -> dict:
     # Whether the image is confirmed unmounted before the gadget is re-presented.
     # The image must NEVER go back to the car while host-mounted RW (corruption).
     image_released = False
+    # Set when another job took over the gadget while we waited for the lock; that
+    # job re-enables the gadget itself, so we must leave it off.
+    yielded_gadget = False
     try:
         # Serialize the mount/umount with music_sync and /api/music/local.
         async with music_sync._image_mount_lock:
             # Re-check: a sync may have started while we waited for the lock.
             if music_sync._active_sync.get("job_id") is not None:
+                yielded_gadget = True
                 raise HTTPException(
                     status_code=409,
                     detail="A music sync started. Delete aborted; try again later.",
                 )
+            if dashcam_archive.purge_active["running"]:
+                yielded_gadget = True
+                raise HTTPException(status_code=409, detail=PURGE_BUSY_DETAIL)
 
             # Step 2: Mount rw (skip if already mounted — we release it either way)
             check = await script_runner.run("mountpoint", ["-q", mount_point], timeout=5)
@@ -651,7 +670,9 @@ async def delete_local_music(req: DeleteLocalRequest) -> dict:
                 image_released = await music_sync._ensure_image_unmounted("delete_local_music")
     finally:
         # Step 5: Re-enable the gadget ONLY if the image is confirmed unmounted.
-        if image_released:
+        if yielded_gadget:
+            logger.info("delete_local_music: aborted; leaving the gadget to the running job")
+        elif image_released:
             await script_runner.run(
                 "bash", [music_sync.GADGET_ENABLE], timeout=15,
             )

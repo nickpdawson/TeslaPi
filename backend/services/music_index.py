@@ -19,11 +19,6 @@ logger = logging.getLogger(__name__)
 SETTING_INDEX_COMPLETE = "music_index_complete"
 SETTING_INDEX_LAST_COMPLETED = "music_index_last_completed_at"
 
-# Commit the walk to SQLite every this many artists or pending writes, so an
-# interrupted walk keeps everything reached so far.
-CHECKPOINT_ARTISTS = 10
-CHECKPOINT_WRITES = 500
-
 # Max depth below the mount root (artist/album/disc).
 MAX_WALK_DEPTH = 3
 
@@ -101,15 +96,18 @@ def _list_artists(mountpoint: str) -> list[str]:
     except OSError as exc:
         raise RuntimeError(f"Music share root {mountpoint} is unreadable: {exc}") from exc
 
+    # follow_symlinks=False: one broken or looping top-level symlink must not abort
+    # the whole walk. The root itself was readable, so a per-entry failure is that
+    # entry's problem, not the share's.
     names = []
     for e in entries:
         if e.name.startswith("."):
             continue
         try:
-            if e.is_dir():
+            if e.is_dir(follow_symlinks=False):
                 names.append(e.name)
         except OSError as exc:
-            raise RuntimeError(f"Music share root {mountpoint} is unreadable: {exc}") from exc
+            logger.warning("Skipping unreadable top-level entry %r: %s", e.name, exc)
     return sorted(names, key=str.lower)
 
 
@@ -226,9 +224,14 @@ async def _index_share(mountpoint: str, db_path: str, state: dict) -> dict:
         seen: set[str] = set()
         inserted = 0
         updated = 0
-        pending = 0
 
+        # No write transaction may stay open across the _walk_artist await: that
+        # await is WAN CIFS I/O lasting seconds to minutes, and an open transaction
+        # holds SQLite's write lock the whole time, so every other writer (sync
+        # marking files synced, settings) fails with "database is locked". Each
+        # artist's writes are committed before the next walk starts.
         for idx, artist in enumerate(artists):
+            pending = 0
             try:
                 files, stat_errors = await asyncio.to_thread(_walk_artist, mountpoint, artist)
             except OSError as exc:
@@ -271,9 +274,8 @@ async def _index_share(mountpoint: str, db_path: str, state: dict) -> dict:
             state["total_files"] = len(seen)
             state["indexed_files"] = len(seen)
 
-            if pending >= CHECKPOINT_WRITES or (idx + 1) % CHECKPOINT_ARTISTS == 0:
+            if pending:
                 await db.commit()
-                pending = 0
 
             if (idx + 1) % 50 == 0:
                 logger.info(

@@ -305,3 +305,71 @@ def test_dev_mode_mock_marks_complete(db_path):
     assert st["complete"] is True and st["active"] is False
     assert _setting(db_path, "music_index_complete") == "true"
     assert asyncio.run(music_index.get_stats(db_path))["index_complete"] is True
+
+
+def test_no_write_transaction_held_across_artist_walks(db_path, tmp_path, monkeypatch):
+    # The walk of each artist is slow WAN I/O. If the previous artist's writes are
+    # still uncommitted, the indexer holds SQLite's write lock through it and every
+    # other writer gets "database is locked". Write from a second connection with
+    # no busy timeout before each walk: it must always get the lock.
+    from backend.config import settings
+    monkeypatch.setattr(settings, "dev_mode", False)
+
+    share = tmp_path / "share"
+    for i in range(4):
+        d = share / f"Artist {i}" / "Album"
+        d.mkdir(parents=True)
+        (d / "t.mp3").write_text("x" * (i + 1))
+
+    real_walk = music_index._walk_artist
+    lock_errors = []
+    walks = []
+
+    def walk(mountpoint, artist):
+        con = sqlite3.connect(db_path, timeout=0)
+        try:
+            con.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('probe', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (artist,))
+            con.commit()
+        except sqlite3.OperationalError as exc:
+            lock_errors.append((artist, str(exc)))
+        finally:
+            con.close()
+        walks.append(artist)
+        return real_walk(mountpoint, artist)
+
+    monkeypatch.setattr(music_index, "_walk_artist", walk)
+
+    async def go():
+        from backend.database import init_db
+        await init_db()
+        stats = await music_index.index_library(str(share), db_path)
+        assert stats["inserted"] == 4
+
+    asyncio.run(go())
+    assert len(walks) == 4
+    assert lock_errors == []
+
+
+def test_broken_top_level_symlink_does_not_abort_walk(db_path, tmp_path, monkeypatch):
+    from backend.config import settings
+    monkeypatch.setattr(settings, "dev_mode", False)
+
+    share = tmp_path / "share"
+    for name in ("Artist A", "Artist B"):
+        d = share / name / "Album"
+        d.mkdir(parents=True)
+        (d / "t.mp3").write_text("x")
+    os.symlink("Loop", share / "Loop")              # ELOOP on stat
+    os.symlink(str(tmp_path / "nowhere"), share / "Dangling")
+
+    async def go():
+        from backend.database import init_db
+        await init_db()
+        return await music_index.index_library(str(share), db_path)
+
+    stats = asyncio.run(go())
+    assert stats["inserted"] == 2
+    assert stats["total_artists"] == 2
+    assert stats["complete"] is True
