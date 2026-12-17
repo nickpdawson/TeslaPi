@@ -162,11 +162,13 @@ def _ago(hours):
 class _Reindex:
     """Spies for the re-index path: share reachability, mount state, index_library."""
 
-    def __init__(self, monkeypatch, mounted=False, mount_ok=True, index_raises=None):
+    def __init__(self, monkeypatch, tmp_path, mounted=False, mount_ok=True, index_raises=None,
+                 index_result=None):
         self.index_calls = []
         self.mounts = []
         self.unmounts = []
         self.mounted = mounted
+        self.share_mount = str(tmp_path / "music-share")
 
         async def reachable():
             return True
@@ -191,7 +193,7 @@ class _Reindex:
             music_index._indexing_state["active"] = False
             if index_raises:
                 raise index_raises
-            return {"total_files": 3}
+            return index_result if index_result is not None else {"total_files": 3}
 
         monkeypatch.setattr(auto_sync, "_is_music_share_reachable", reachable)
         monkeypatch.setattr(share_browser, "is_mounted", is_mounted)
@@ -205,61 +207,61 @@ class _Reindex:
         monkeypatch.setattr(music_index, "index_library", index_library)
         monkeypatch.setitem(auto_sync._state, "last_reindex_attempt_at", None)
         monkeypatch.setitem(music_index._indexing_state, "active", False)
-        monkeypatch.setattr(music_sync, "SHARE_MOUNT", "/tmp/teslapi-test-music-share")
+        monkeypatch.setattr(music_sync, "SHARE_MOUNT", self.share_mount)
 
 
 def _reindex(db_path):
     return asyncio.run(auto_sync._maybe_reindex_music(db_path))
 
 
-def test_reindex_runs_on_empty_index_and_unmounts(client, db_path, monkeypatch):
-    spy = _Reindex(monkeypatch)
+def test_reindex_runs_on_empty_index_and_unmounts(client, db_path, monkeypatch, tmp_path):
+    spy = _Reindex(monkeypatch, tmp_path)
     assert _reindex(db_path) is True
     assert len(spy.index_calls) == 1
-    assert spy.mounts == ["/tmp/teslapi-test-music-share"]
-    assert spy.unmounts == ["/tmp/teslapi-test-music-share"]
+    assert spy.mounts == [spy.share_mount]
+    assert spy.unmounts == [spy.share_mount]
     assert music_index.get_indexing_status()["active"] is False
     # A finished run is recorded so the next check does not redo it.
     assert _get(db_path, "music_index_last_completed_at") is not None
 
 
-def test_reindex_runs_when_no_completion_record(client, db_path, monkeypatch):
+def test_reindex_runs_when_no_completion_record(client, db_path, monkeypatch, tmp_path):
     # The live Pi: an Aug 11 index cut off at artist 349, with no completion key.
     _add_track(db_path, "/A/x/1.mp3", synced=1)
-    spy = _Reindex(monkeypatch)
+    spy = _Reindex(monkeypatch, tmp_path)
     assert _reindex(db_path) is True
     assert len(spy.index_calls) == 1
 
 
-def test_reindex_runs_when_last_index_incomplete(client, db_path, monkeypatch):
+def test_reindex_runs_when_last_index_incomplete(client, db_path, monkeypatch, tmp_path):
     _add_track(db_path, "/A/x/1.mp3", synced=1)
     _set(db_path, "music_index_last_completed_at", _ago(1))
     _set(db_path, "music_index_complete", "false")
-    spy = _Reindex(monkeypatch)
+    spy = _Reindex(monkeypatch, tmp_path)
     assert _reindex(db_path) is True
     assert len(spy.index_calls) == 1
 
 
-def test_reindex_runs_when_index_is_stale(client, db_path, monkeypatch):
+def test_reindex_runs_when_index_is_stale(client, db_path, monkeypatch, tmp_path):
     _add_track(db_path, "/A/x/1.mp3", synced=1)
     _set(db_path, "music_index_last_completed_at", _ago(25))
     _set(db_path, "music_index_complete", "true")
-    spy = _Reindex(monkeypatch)
+    spy = _Reindex(monkeypatch, tmp_path)
     assert _reindex(db_path) is True
     assert len(spy.index_calls) == 1
 
 
-def test_reindex_skipped_when_fresh_and_complete(client, db_path, monkeypatch):
+def test_reindex_skipped_when_fresh_and_complete(client, db_path, monkeypatch, tmp_path):
     _add_track(db_path, "/A/x/1.mp3", synced=1)
     _set(db_path, "music_index_last_completed_at", _ago(2))
     _set(db_path, "music_index_complete", "true")
-    spy = _Reindex(monkeypatch)
+    spy = _Reindex(monkeypatch, tmp_path)
     assert _reindex(db_path) is False
     assert spy.index_calls == []
 
 
-def test_reindex_backs_off_after_an_attempt(client, db_path, monkeypatch):
-    spy = _Reindex(monkeypatch, index_raises=RuntimeError("walk failed"))
+def test_reindex_backs_off_after_an_attempt(client, db_path, monkeypatch, tmp_path):
+    spy = _Reindex(monkeypatch, tmp_path, index_raises=RuntimeError("walk failed"))
     assert _reindex(db_path) is True
     assert _reindex(db_path) is False          # inside the retry window
     assert len(spy.index_calls) == 1
@@ -270,23 +272,23 @@ def test_reindex_backs_off_after_an_attempt(client, db_path, monkeypatch):
     assert len(spy.index_calls) == 2
 
 
-def test_reindex_releases_claim_when_mount_fails(client, db_path, monkeypatch):
-    spy = _Reindex(monkeypatch, mount_ok=False)
+def test_reindex_releases_claim_when_mount_fails(client, db_path, monkeypatch, tmp_path):
+    spy = _Reindex(monkeypatch, tmp_path, mount_ok=False)
     assert _reindex(db_path) is True
     assert spy.index_calls == []
     assert spy.unmounts == []
     assert music_index.get_indexing_status()["active"] is False
 
 
-def test_reindex_leaves_existing_mount_alone(client, db_path, monkeypatch):
-    spy = _Reindex(monkeypatch, mounted=True)
+def test_reindex_leaves_existing_mount_alone(client, db_path, monkeypatch, tmp_path):
+    spy = _Reindex(monkeypatch, tmp_path, mounted=True)
     assert _reindex(db_path) is True
     assert spy.mounts == []
     assert spy.unmounts == []
 
 
-def test_reindex_skipped_while_sync_or_index_runs(client, db_path, monkeypatch):
-    spy = _Reindex(monkeypatch)
+def test_reindex_skipped_while_sync_or_index_runs(client, db_path, monkeypatch, tmp_path):
+    spy = _Reindex(monkeypatch, tmp_path)
     monkeypatch.setitem(music_sync._active_sync, "job_id", 5)
     assert _reindex(db_path) is False
     monkeypatch.setitem(music_sync._active_sync, "job_id", None)
@@ -298,11 +300,22 @@ def test_reindex_skipped_while_sync_or_index_runs(client, db_path, monkeypatch):
 def test_reindex_refuses_empty_mount(client, db_path, monkeypatch, tmp_path):
     # index_library deletes every row it does not find; an empty mount would wipe it.
     from backend.config import settings
-    spy = _Reindex(monkeypatch, mounted=True)
+    spy = _Reindex(monkeypatch, tmp_path, mounted=True)
     empty = tmp_path / "share"
     empty.mkdir()
     monkeypatch.setattr(music_sync, "SHARE_MOUNT", str(empty))
     monkeypatch.setattr(settings, "dev_mode", False)
     assert _reindex(db_path) is True
     assert spy.index_calls == []
+    assert music_index.get_indexing_status()["active"] is False
+
+
+def test_reindex_incomplete_run_is_not_recorded_as_done(client, db_path, monkeypatch, tmp_path):
+    # index_library leaves the completed-at stamp unset when its walk is cut off;
+    # auto_sync must not write it on its behalf.
+    spy = _Reindex(monkeypatch, tmp_path, index_result={"complete": False, "total_files": 50})
+    assert _reindex(db_path) is True
+    assert len(spy.index_calls) == 1
+    assert _get(db_path, "music_index_last_completed_at") is None
+    assert auto_sync._state["last_action"] == "music re-index incomplete (50 files)"
     assert music_index.get_indexing_status()["active"] is False

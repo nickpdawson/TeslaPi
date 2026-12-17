@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -268,13 +269,22 @@ def _classify_batch_files(batch: list[str]) -> tuple[list[str], list[str], list[
         src = os.path.join(SHARE_MOUNT, rel)
         dst = os.path.join(MUSIC_DEST, rel)
         try:
-            if not os.path.exists(src):
-                vanished.append(path)
-            elif os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src):
-                verified.append(path)
-            else:
-                unresolved.append(path)
+            src_st = os.stat(src)
+        except (FileNotFoundError, NotADirectoryError):
+            vanished.append(path)
+            continue
         except OSError:
+            # EIO, ESTALE, EACCES, ENOTCONN: a flaky CIFS mount, not a deleted file.
+            unresolved.append(path)
+            continue
+        try:
+            dst_st = os.stat(dst)
+        except OSError:
+            unresolved.append(path)
+            continue
+        if stat.S_ISREG(dst_st.st_mode) and dst_st.st_size == src_st.st_size:
+            verified.append(path)
+        else:
             unresolved.append(path)
     return verified, vanished, unresolved
 
@@ -301,6 +311,19 @@ async def _reconcile_partial_batch(job_id: int, batch: list[str], db_path: str) 
         return 0, 0, len(batch)
 
     verified, vanished, unresolved = await asyncio.to_thread(_classify_batch_files, batch)
+
+    # The share can drop while the batch is checked, and every stat after that
+    # looks like a deleted file. Check again before deleting any index rows.
+    if vanished and (
+        not await _share_responsive() or not await asyncio.to_thread(_share_has_entries)
+    ):
+        logger.warning(
+            "Sync job %d: share stopped responding while checking the batch; "
+            "not removing %d file(s) from the index",
+            job_id, len(vanished),
+        )
+        unresolved.extend(vanished)
+        vanished = []
 
     if vanished:
         await _prune_missing_files(db_path, vanished)

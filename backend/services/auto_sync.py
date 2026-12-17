@@ -405,12 +405,19 @@ async def _maybe_reindex_music(db_path: str | None = None) -> bool:
         # wipe the index.
         if not settings.dev_mode and not await asyncio.to_thread(_mount_has_entries, mountpoint):
             raise RuntimeError(f"{mountpoint} is empty; not indexing")
-        stats = await music_index.index_library(mountpoint, db_path)
-        # Older index code does not record when it finished; record it here so a
-        # good index is not redone every retry interval.
-        if await _get_setting_at(db_path, _SETTING_INDEX_COMPLETED_AT) == before:
-            await _set_setting_at(db_path, _SETTING_INDEX_COMPLETED_AT, started_at)
-        _state["last_action"] = f"re-indexed music library ({(stats or {}).get('total_files', 0)} files)"
+        stats = await music_index.index_library(mountpoint, db_path) or {}
+        total = stats.get("total_files", 0)
+        if stats.get("complete") is False:
+            # index_library left the completed-at stamp alone on purpose; writing
+            # it here would mark a cut-off walk as current.
+            logger.warning("Auto-sync: music re-index did not finish (%d files)", total)
+            _state["last_action"] = f"music re-index incomplete ({total} files)"
+        else:
+            # Older index code does not record when it finished; record it here so
+            # a good index is not redone every retry interval.
+            if await _get_setting_at(db_path, _SETTING_INDEX_COMPLETED_AT) == before:
+                await _set_setting_at(db_path, _SETTING_INDEX_COMPLETED_AT, started_at)
+            _state["last_action"] = f"re-indexed music library ({total} files)"
     except Exception as exc:
         logger.warning("Auto-sync: music re-index failed: %s", exc)
         _state["last_action"] = f"music re-index failed: {exc}"

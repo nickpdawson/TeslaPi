@@ -73,3 +73,29 @@ def test_music_user_never_gets_archive_password(conf_path):
 def test_missing_share_name_is_none(conf_path):
     _write(conf_path, MUSIC_SERVER="10.15.1.5", MUSIC_USER="azuser")
     assert get_music_share_config() is None
+
+
+_ARCHIVE_CREDS = dict(SHARE_USER="guest", SHARE_PASSWORD="archivepw", SHARE_DOMAIN="ARCHIVE")
+
+
+def test_separate_music_server_never_gets_archive_creds(conf_path):
+    # Archive credentials must not be sent to a different host.
+    _write(conf_path, ARCHIVE_SERVER="10.15.15.5", MUSIC_SERVER="10.15.1.5",
+           MUSIC_SHARE_NAME="music", MUSIC_USER="", **_ARCHIVE_CREDS)
+    cfg = get_music_share_config()
+    assert cfg["server"] == "10.15.1.5"
+    assert (cfg["username"], cfg["password"], cfg["domain"]) == ("", "", "")
+
+
+def test_music_password_never_paired_with_archive_user(conf_path):
+    _write(conf_path, ARCHIVE_SERVER="10.15.15.5", MUSIC_SHARE_NAME="music",
+           MUSIC_PASSWORD="musicpw", **_ARCHIVE_CREDS)
+    cfg = get_music_share_config()
+    assert (cfg["username"], cfg["password"], cfg["domain"]) == ("", "musicpw", "")
+
+
+def test_same_server_without_music_creds_uses_archive_creds(conf_path):
+    _write(conf_path, ARCHIVE_SERVER="10.15.15.5", MUSIC_SERVER="10.15.15.5",
+           MUSIC_SHARE_NAME="music", **_ARCHIVE_CREDS)
+    cfg = get_music_share_config()
+    assert (cfg["username"], cfg["password"], cfg["domain"]) == ("guest", "archivepw", "ARCHIVE")

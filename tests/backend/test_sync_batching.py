@@ -11,6 +11,8 @@ lifecycle (``_supervise_rsync`` is stubbed).
 """
 import asyncio
 import contextlib
+import errno
+import os
 import sqlite3
 
 import pytest
@@ -538,3 +540,79 @@ def test_prune_missing_files_retries_transient_lock(db_path, monkeypatch):
 
     assert state["n"] == 2
     assert _all_paths(db_path) == {paths[2]}
+
+
+def test_classify_treats_source_io_error_as_unresolved(monkeypatch, tmp_path):
+    # A flaky CIFS mount raises EIO/ESTALE/ENOTCONN; that is not a deleted file.
+    src, dst = _share_tree(tmp_path, monkeypatch)
+    flaky = "/A/x/flaky.mp3"
+    gone = "/A/x/gone.mp3"
+    _put(src, flaky, 500)
+    _put(dst, flaky, 500)
+    real_stat = os.stat
+    flaky_src = str(src / flaky.lstrip("/"))
+
+    def fake_stat(path, *a, **k):
+        if str(path) == flaky_src:
+            raise OSError(errno.EIO, "Input/output error", path)
+        return real_stat(path, *a, **k)
+
+    monkeypatch.setattr(ms.os, "stat", fake_stat)
+
+    verified, vanished, unresolved = ms._classify_batch_files([flaky, gone])
+
+    assert verified == []
+    assert vanished == [gone]
+    assert unresolved == [flaky]
+
+
+def test_partial_batch_io_error_is_not_pruned(db_path, monkeypatch, tmp_path):
+    _init(db_path)
+    src, dst = _share_tree(tmp_path, monkeypatch)
+    _put(src, "/A/x/keep.mp3", 10)
+    flaky = "/A/x/flaky.mp3"
+    _put(src, flaky, 500)
+    _seed(db_path, [flaky])
+    jid = _new_job(db_path)
+    real_stat = os.stat
+    flaky_src = str(src / flaky.lstrip("/"))
+
+    def fake_stat(path, *a, **k):
+        if str(path) == flaky_src:
+            raise OSError(errno.ESTALE, "Stale file handle", path)
+        return real_stat(path, *a, **k)
+
+    monkeypatch.setattr(ms.os, "stat", fake_stat)
+
+    result = _run(ms._reconcile_partial_batch(jid, [flaky], db_path))
+
+    assert result == (0, 0, 1)
+    assert _all_paths(db_path) == {flaky}
+
+
+def test_partial_batch_prunes_nothing_when_share_drops_mid_check(db_path, monkeypatch, tmp_path):
+    # The share answers before the batch is checked and is gone afterwards; the
+    # "vanished" files only look deleted because the mount dropped.
+    _init(db_path)
+    src, dst = _share_tree(tmp_path, monkeypatch)
+    _put(src, "/A/x/keep.mp3", 10)
+    good = "/A/x/good.mp3"
+    _put(src, good, 300)
+    _put(dst, good, 300)
+    paths = [good, "/A/x/gone1.mp3", "/A/x/gone2.mp3"]
+    _seed(db_path, paths)
+    jid = _new_job(db_path)
+    calls = {"n": 0}
+
+    async def responsive_once(*_a, **_k):
+        calls["n"] += 1
+        return calls["n"] == 1
+
+    monkeypatch.setattr(ms, "_share_responsive", responsive_once)
+
+    result = _run(ms._reconcile_partial_batch(jid, paths, db_path))
+
+    assert calls["n"] == 2
+    assert result == (1, 0, 2)
+    assert _all_paths(db_path) == set(paths)
+    assert _synced(db_path) == {good}
