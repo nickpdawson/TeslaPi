@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from backend.config import settings
 from backend import database
-from backend.services import music_index, music_sync, share_browser
+from backend.services import dashcam_archive, music_index, music_sync, share_browser
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/music")
@@ -43,6 +43,8 @@ _mount_lock = asyncio.Lock()
 _last_mount_access: float = 0
 _unmount_task: Optional[asyncio.Task] = None
 MOUNT_IDLE_TIMEOUT = 300  # 5 minutes
+
+PURGE_BUSY_DETAIL = "Dashcam space is being freed; try again in a minute"
 
 
 class SyncRequest(BaseModel):
@@ -101,33 +103,79 @@ async def _ensure_music_share_mounted() -> str:
         return MUSIC_SHARE_MOUNT
 
 
-def _should_unmount_idle(elapsed: float, sync_active: bool) -> bool:
+def _should_unmount_idle(elapsed: float, sync_active: bool, indexing_active: bool = False) -> bool:
     """Whether the idle timer should lazy-unmount the music share this cycle.
 
-    A sync uses the SAME mountpoint (music_sync.SHARE_MOUNT == MUSIC_SHARE_MOUNT ==
-    /mnt/music_share), so unmounting while a sync runs would `umount -l` the source out
-    from under rsync mid-transfer. Only unmount once idle AND no sync is active.
+    A sync and the indexer both read the SAME mountpoint (music_sync.SHARE_MOUNT ==
+    MUSIC_SHARE_MOUNT == /mnt/music_share). Unmounting under a sync kills rsync
+    mid-transfer; unmounting under the indexer made every remaining artist fail to
+    list, which is how the index stopped at "C" on the live Pi. Only unmount once
+    idle AND neither is running.
     """
-    return elapsed >= MOUNT_IDLE_TIMEOUT and not sync_active
+    return elapsed >= MOUNT_IDLE_TIMEOUT and not sync_active and not indexing_active
+
+
+UNMOUNT_POLL_SECONDS = 30
 
 
 async def _schedule_unmount() -> None:
     """Unmount the music share after idle timeout."""
     global _last_mount_access
     while True:
-        await asyncio.sleep(30)  # Check every 30s
+        await asyncio.sleep(UNMOUNT_POLL_SECONDS)
         elapsed = time.time() - _last_mount_access
         sync_active = music_sync._active_sync.get("job_id") is not None
-        if sync_active:
-            # Defer while a sync holds the share; keep checking. The sync manages its
-            # own unmount when it finishes.
-            _last_mount_access = time.time()  # push the idle window past the sync
+        indexing_active = bool(music_index.get_indexing_status().get("active", False))
+        if sync_active or indexing_active:
+            # Defer while a sync or index holds the share; keep checking. Push the
+            # idle window past the job so the 5-minute timer starts when it ends.
+            _last_mount_access = time.time()
             continue
-        if _should_unmount_idle(elapsed, sync_active):
+        if _should_unmount_idle(elapsed, sync_active, indexing_active):
             if await share_browser.is_mounted(MUSIC_SHARE_MOUNT):
+                # A sync or index can start while is_mounted awaits; check again
+                # with no await between the check and the unmount.
+                if (music_sync._active_sync.get("job_id") is not None
+                        or music_index.get_indexing_status().get("active", False)):
+                    _last_mount_access = time.time()
+                    continue
                 logger.info("Unmounting idle music share after %.0fs", elapsed)
                 await share_browser.unmount_share(MUSIC_SHARE_MOUNT)
             break
+
+
+_index_task: Optional[asyncio.Task] = None
+
+
+async def _run_index(mountpoint: str) -> None:
+    """Run index_library while keeping the share's idle timer fresh.
+
+    Exceptions are logged here: a bare create_task would leave them as an
+    unretrieved task exception that nobody sees.
+    """
+    global _last_mount_access
+
+    async def _keepalive() -> None:
+        global _last_mount_access
+        while True:
+            _last_mount_access = time.time()
+            await asyncio.sleep(UNMOUNT_POLL_SECONDS)
+
+    keeper = asyncio.create_task(_keepalive())
+    try:
+        stats = await music_index.index_library(mountpoint, settings.database_path)
+        if stats.get("complete") is False:
+            logger.warning("Music index finished incomplete: %s", stats)
+        else:
+            logger.info("Music index finished: %s", stats)
+    except asyncio.CancelledError:
+        logger.warning("Music index cancelled")
+        raise
+    except Exception:
+        logger.exception("Music index failed")
+    finally:
+        keeper.cancel()
+        _last_mount_access = time.time()
 
 
 # --- Library endpoints ---
@@ -260,7 +308,8 @@ async def trigger_index() -> dict:
     if not music_index.try_claim_indexing():
         raise HTTPException(status_code=409, detail="Indexing already in progress")
 
-    asyncio.create_task(music_index.index_library(mountpoint, settings.database_path))
+    global _index_task
+    _index_task = asyncio.create_task(_run_index(mountpoint))
     return {"message": "Indexing started", "status": "indexing"}
 
 
@@ -559,6 +608,10 @@ async def delete_local_music(req: DeleteLocalRequest) -> dict:
             status_code=409,
             detail="A music sync is in progress. Try again once it finishes.",
         )
+    # cam_purge holds the gadget off while it mounts the cam image read-write. Our
+    # gadget re-enable at the end would present that image to the car mid-purge.
+    if dashcam_archive.purge_active["running"]:
+        raise HTTPException(status_code=409, detail=PURGE_BUSY_DETAIL)
 
     # Step 1: Disable gadget (required to mount the image read-write)
     result = await script_runner.run(
@@ -570,15 +623,22 @@ async def delete_local_music(req: DeleteLocalRequest) -> dict:
     # Whether the image is confirmed unmounted before the gadget is re-presented.
     # The image must NEVER go back to the car while host-mounted RW (corruption).
     image_released = False
+    # Set when another job took over the gadget while we waited for the lock; that
+    # job re-enables the gadget itself, so we must leave it off.
+    yielded_gadget = False
     try:
         # Serialize the mount/umount with music_sync and /api/music/local.
         async with music_sync._image_mount_lock:
             # Re-check: a sync may have started while we waited for the lock.
             if music_sync._active_sync.get("job_id") is not None:
+                yielded_gadget = True
                 raise HTTPException(
                     status_code=409,
                     detail="A music sync started. Delete aborted; try again later.",
                 )
+            if dashcam_archive.purge_active["running"]:
+                yielded_gadget = True
+                raise HTTPException(status_code=409, detail=PURGE_BUSY_DETAIL)
 
             # Step 2: Mount rw (skip if already mounted — we release it either way)
             check = await script_runner.run("mountpoint", ["-q", mount_point], timeout=5)
@@ -610,7 +670,9 @@ async def delete_local_music(req: DeleteLocalRequest) -> dict:
                 image_released = await music_sync._ensure_image_unmounted("delete_local_music")
     finally:
         # Step 5: Re-enable the gadget ONLY if the image is confirmed unmounted.
-        if image_released:
+        if yielded_gadget:
+            logger.info("delete_local_music: aborted; leaving the gadget to the running job")
+        elif image_released:
             await script_runner.run(
                 "bash", [music_sync.GADGET_ENABLE], timeout=15,
             )
