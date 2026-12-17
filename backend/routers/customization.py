@@ -135,22 +135,20 @@ async def upload_lock_chime(file: UploadFile) -> dict:
         os.write(fd, contents)
         os.close(fd)
 
-        # Disable gadget
-        await _disable_gadget()
-
-        try:
-            # Mount boombox rw
-            await _mount_boombox(read_only=False)
-
+        async with dashcam_archive.gadget_lock:
+            # A purge may have started while the upload was being read.
+            _refuse_during_purge()
+            await _disable_gadget()
             try:
-                # Copy file as LockChime.wav
-                dest = os.path.join(BOOMBOX_MOUNT, LOCK_CHIME_FILENAME)
-                shutil.copy2(tmp_path, dest)
-                logger.info("Installed LockChime.wav (%d bytes)", len(contents))
+                await _mount_boombox(read_only=False)
+                try:
+                    dest = os.path.join(BOOMBOX_MOUNT, LOCK_CHIME_FILENAME)
+                    shutil.copy2(tmp_path, dest)
+                    logger.info("Installed LockChime.wav (%d bytes)", len(contents))
+                finally:
+                    await _unmount_boombox()
             finally:
-                await _unmount_boombox()
-        finally:
-            await _enable_gadget()
+                await _enable_gadget()
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -205,19 +203,19 @@ async def remove_lock_chime() -> dict:
         logger.info("Dev mode: would remove LockChime.wav from boombox image")
         return {"message": "Lock chime removed (dev mode)", "removed": True}
 
-    await _disable_gadget()
-
-    try:
-        await _mount_boombox(read_only=False)
-
+    async with dashcam_archive.gadget_lock:
+        _refuse_during_purge()
+        await _disable_gadget()
         try:
-            chime_path = os.path.join(BOOMBOX_MOUNT, LOCK_CHIME_FILENAME)
-            if os.path.isfile(chime_path):
-                os.unlink(chime_path)
-                logger.info("Removed LockChime.wav from boombox image")
-                return {"message": "Lock chime removed", "removed": True}
-            return {"message": "No lock chime was installed", "removed": False}
+            await _mount_boombox(read_only=False)
+            try:
+                chime_path = os.path.join(BOOMBOX_MOUNT, LOCK_CHIME_FILENAME)
+                if os.path.isfile(chime_path):
+                    os.unlink(chime_path)
+                    logger.info("Removed LockChime.wav from boombox image")
+                    return {"message": "Lock chime removed", "removed": True}
+                return {"message": "No lock chime was installed", "removed": False}
+            finally:
+                await _unmount_boombox()
         finally:
-            await _unmount_boombox()
-    finally:
-        await _enable_gadget()
+            await _enable_gadget()

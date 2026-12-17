@@ -26,6 +26,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 
 from backend import database
@@ -43,6 +44,12 @@ MTIME_SLACK_SEC = 2.0
 HASH_CHUNK = 64 * 1024
 # Per-event budget for reading the NAS copies with the gadget still up.
 NAS_SNAPSHOT_TIMEOUT_SEC = 60.0
+# Budget for the candidate scan (stat of every cam file and its NAS copy). A hung
+# share must not leave purge_active set and the auto-sync loop stuck forever.
+VERIFY_TIMEOUT_SEC = 120.0
+# soft: a dead NFS server returns EIO after timeo*retrans instead of blocking stat()
+# forever (timeo is in tenths of a second).
+NFS_MOUNT_OPTIONS = "soft,timeo=50,retrans=2"
 # Read by teslapi-gadget-enable.sh (TESLAPI_GADGET_HOLD_FILE); keep the defaults equal.
 GADGET_HOLD_FILE = os.environ.get("TESLAPI_GADGET_HOLD_FILE", "/run/teslapi/gadget-hold")
 
@@ -192,9 +199,10 @@ def delete_event(cam_root: str, archived: set, snapshot: dict, ev: dict) -> int:
 
     Runs with the gadget down, so it reads only the local cam image; the NAS side
     comes from ``snapshot`` (taken by snapshot_nas while the gadget was up). Returns
-    bytes freed. Stops at the first file that doesn't match and keeps the rest."""
+    bytes freed. Every file is checked before any is removed, so a mismatch keeps the
+    whole event rather than leaving half of it."""
     path = os.path.join(cam_root, "TeslaCam", ev["event_type"], ev["event_dir"])
-    freed = 0
+    sizes = []
     for name in ev["files"]:
         key = (ev["event_type"], ev["event_dir"], name)
         cam_file = os.path.join(path, name)
@@ -205,9 +213,12 @@ def delete_event(cam_root: str, archived: set, snapshot: dict, ev: dict) -> int:
             cam_fp = None
         if key not in archived or nas_fp is None or cam_fp is None or not same_content(cam_fp, nas_fp):
             logger.warning("Cam purge: %s does not match its NAS copy; keeping the event", cam_file)
-            return freed
+            return 0
+        sizes.append((cam_file, cam_fp[0]))
+    freed = 0
+    for cam_file, size in sizes:
         os.remove(cam_file)
-        freed += cam_fp[0]
+        freed += size
     try:
         os.rmdir(path)
     except OSError as exc:
@@ -215,14 +226,18 @@ def delete_event(cam_root: str, archived: set, snapshot: dict, ev: dict) -> int:
     return freed
 
 
-def set_hold(reason: str) -> None:
-    """Block every gadget enable until a human clears GADGET_HOLD_FILE or reboots."""
+def set_hold(reason: str) -> bool:
+    """Block every gadget enable until a human clears GADGET_HOLD_FILE or reboots.
+
+    Returns False if the hold could not be written."""
     try:
         os.makedirs(os.path.dirname(GADGET_HOLD_FILE), exist_ok=True)
         with open(GADGET_HOLD_FILE, "w") as fh:
             fh.write(f"{_now()} {reason}\n")
     except OSError as exc:
         logger.error("Cam purge: could not write the gadget hold %s: %s", GADGET_HOLD_FILE, exc)
+        return False
+    return True
 
 
 def clear_hold() -> None:
@@ -326,6 +341,7 @@ async def _mount_nas() -> bool:
         share_type=cfg["share_type"], server=cfg["server"], path=cfg["share_name"],
         mountpoint=da.ARCHIVE_MOUNT, username=cfg["username"], password=cfg["password"],
         domain=cfg["domain"], read_only=True,
+        mount_options=NFS_MOUNT_OPTIONS if cfg["share_type"] == "nfs" else "",
     )
     if not ok:
         raise RuntimeError("Could not mount the archive share")
@@ -344,13 +360,24 @@ async def _purge(db_path: str) -> None:
         try:
             st = os.statvfs(da.CAM_MOUNT)
             free, total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
-            candidates = await asyncio.to_thread(verified_events, da.CAM_MOUNT, da.ARCHIVE_MOUNT, archived)
+            try:
+                candidates = await asyncio.wait_for(
+                    asyncio.to_thread(verified_events, da.CAM_MOUNT, da.ARCHIVE_MOUNT, archived),
+                    VERIFY_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                raise RuntimeError(
+                    f"Checking dashcam events against the NAS timed out after "
+                    f"{VERIFY_TIMEOUT_SEC:.0f} s (share not responding); nothing deleted"
+                ) from None
             chosen = pick_events(candidates, free, total)
         finally:
             if not await music_sync._ensure_image_unmounted(
                 "Cam purge (scan)", image=da.CAM_IMAGE, mount=da.CAM_MOUNT,
             ):
-                raise RuntimeError("Could not release the read-only cam mount")
+                pending = sys.exc_info()[1]
+                msg = "Could not release the read-only cam mount"
+                raise RuntimeError(f"{msg} (after: {pending})" if pending else msg)
 
         if not chosen:
             logger.info(
@@ -372,8 +399,8 @@ async def _purge(db_path: str) -> None:
             "Cam purge: %.0f%% free; deleting %d archived event(s), oldest %s",
             100 * free / total, len(chosen), chosen[0]["event_dir"],
         )
-        events, freed = await _delete_with_gadget_down(chosen, archived, snapshot)
-        last_purge.update(at=_now(), events=events, bytes=freed, error=None)
+        events, freed, enable_error = await _delete_with_gadget_down(chosen, archived, snapshot)
+        last_purge.update(at=_now(), events=events, bytes=freed, error=enable_error)
         da.cam_space.update(free_bytes=free + freed, total_bytes=total, checked_at=_now())
         logger.info("Cam purge: deleted %d event(s), %.1f GB", events, freed / 1e9)
     finally:
@@ -383,13 +410,22 @@ async def _purge(db_path: str) -> None:
 
 async def _delete_with_gadget_down(
     chosen: list[dict], archived: set, snapshot: dict,
-) -> tuple[int, int]:
+) -> tuple[int, int, str | None]:
+    """Returns (events deleted, bytes freed, error from re-enabling the gadget or None)."""
+    async with da.gadget_lock:
+        return await _delete_locked(chosen, archived, snapshot)
+
+
+async def _delete_locked(
+    chosen: list[dict], archived: set, snapshot: dict,
+) -> tuple[int, int, str | None]:
     res = await script_runner.run("bash", [music_sync.GADGET_DISABLE], timeout=15)
     if res.returncode != 0:
         # Non-zero means the gadget still owns the image: the car can write it.
         raise RuntimeError(f"USB gadget disable failed (rc={res.returncode}); nothing deleted")
 
     fsck_unsafe = False
+    enable_error = None
     try:
         res = await script_runner.run("losetup", ["--find", "--show", da.CAM_IMAGE], timeout=10)
         loop_dev = res.stdout.strip()
@@ -397,7 +433,11 @@ async def _delete_with_gadget_down(
             raise RuntimeError(f"losetup failed: {res.stderr.strip()}")
         # Hold first: if this process dies mid-fsck (OOM, restart), the hold survives
         # in /run and startup recovery won't hand a half-repaired image to the car.
-        set_hold("cam fsck in progress (cleared when it finishes cleanly)")
+        # Without the hold that protection is gone, so don't start fsck at all.
+        if not set_hold("cam fsck in progress (cleared when it finishes cleanly)"):
+            raise RuntimeError(
+                f"Could not write the gadget hold {GADGET_HOLD_FILE}; fsck not run, nothing deleted"
+            )
         result = await _fsck(loop_dev)
         if result == FSCK_UNSAFE:
             fsck_unsafe = True
@@ -419,7 +459,6 @@ async def _delete_with_gadget_down(
             freed += n
             if n == ev["bytes"]:
                 events += 1
-        return events, freed
     finally:
         released = await music_sync._ensure_image_unmounted(
             "Cam purge", image=da.CAM_IMAGE, mount=da.CAM_MOUNT,
@@ -442,7 +481,10 @@ async def _delete_with_gadget_down(
         else:
             res = await script_runner.run("bash", [music_sync.GADGET_ENABLE], timeout=15)
             if res.returncode != 0:
-                logger.error(
-                    "Cam purge: gadget enable refused (rc=%d): %s",
-                    res.returncode, (res.stderr or "").strip()[:300],
+                detail = (res.stderr or "").strip()[:300]
+                logger.error("Cam purge: gadget enable refused (rc=%d): %s", res.returncode, detail)
+                enable_error = (
+                    f"USB gadget enable failed after the purge (rc={res.returncode}); "
+                    f"the car has no drives: {detail}"
                 )
+    return events, freed, enable_error

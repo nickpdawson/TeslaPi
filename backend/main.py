@@ -90,7 +90,7 @@ async def recover_gadget_on_startup(
     gadget hold is set (fsck may have been killed mid-repair). The enable script
     repeats the same checks before it binds.
 
-    Returns what it did: "bound", "held", "busy", "enabled" or "failed".
+    Returns what it did: "bound", "held", "no_images", "busy", "enabled" or "failed".
     """
     from backend.services import cam_purge, music_sync, script_runner
 
@@ -104,6 +104,11 @@ async def recover_gadget_on_startup(
             "once the images are checked.", reason, cam_purge.GADGET_HOLD_FILE,
         )
         return "held"
+
+    if not any(os.path.exists(os.path.join(backing_dir, name)) for name in image_mounts):
+        # Fresh Pi: setup hasn't created the images yet, so there is nothing to present.
+        logger.info("Startup: no backing images in %s yet; leaving the USB gadget alone", backing_dir)
+        return "no_images"
 
     for name, mount in image_mounts.items():
         image = os.path.join(backing_dir, name)

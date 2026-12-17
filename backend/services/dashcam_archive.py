@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 # the archive and music paths can check it without importing cam_purge.
 purge_active: dict = {"running": False}
 
+# Held by every section that takes the USB gadget down and brings it back up (cam
+# purge, lock chime, /gadget/toggle), so one can't re-enable the gadget while another
+# still has an image mounted read-write.
+gadget_lock = asyncio.Lock()
+
 # Active archive tracking
 _active_archive: dict = {
     "job_id": None,

@@ -11,6 +11,12 @@ import backend.services.dashcam_archive as da
 
 
 @pytest.fixture(autouse=True)
+def fresh_gadget_lock(monkeypatch):
+    # asyncio.Lock binds to the first loop that waits on it; each test gets its own.
+    monkeypatch.setattr(da, "gadget_lock", asyncio.Lock())
+
+
+@pytest.fixture(autouse=True)
 def hold_file(tmp_path, monkeypatch):
     p = tmp_path / "run" / "gadget-hold"
     monkeypatch.setattr(cp, "GADGET_HOLD_FILE", str(p))
@@ -118,7 +124,9 @@ def test_delete_event_keeps_file_missing_from_snapshot(tmp_path):
     ev["files"] = ["a.mp4", "b.mp4"]
     _, snap = _snap(nas, [ev])
     del snap[("SavedClips", "e1", "b.mp4")]
-    assert cp.delete_event(str(cam), archived, snap, ev) == 10
+    assert cp.delete_event(str(cam), archived, snap, ev) == 0
+    # a.mp4 matched, but the event is kept whole: nothing is removed.
+    assert (cam / "TeslaCam" / "SavedClips" / "e1" / "a.mp4").exists()
     assert (cam / "TeslaCam" / "SavedClips" / "e1" / "b.mp4").exists()
 
 
@@ -290,8 +298,8 @@ def test_clean_fsck_clears_its_hold_and_enables(monkeypatch, hold_file):
     monkeypatch.setattr(cp, "_fsck", fsck_ok)
     monkeypatch.setattr(cp.music_sync, "_ensure_image_unmounted", released)
     monkeypatch.setattr(cp, "delete_event", lambda *a: 5)
-    events, freed = asyncio.run(cp._delete_with_gadget_down([{"bytes": 5}], set(), {}))
-    assert (events, freed) == (1, 5)
+    events, freed, enable_error = asyncio.run(cp._delete_with_gadget_down([{"bytes": 5}], set(), {}))
+    assert (events, freed, enable_error) == (1, 5, None)
     assert not hold_file.exists()
     assert ("bash", [cp.music_sync.GADGET_ENABLE]) in calls
 
@@ -536,3 +544,279 @@ def test_recovery_tears_down_a_configured_but_unbound_gadget(monkeypatch, tmp_pa
 def test_recovery_reports_failure_when_nothing_binds(monkeypatch, tmp_path):
     out, _, _, _ = _recovery(monkeypatch, tmp_path, bound_after=False)
     assert out == "failed"
+
+
+# --- Re-review fixes: gadget_lock, NAS timeouts, all-or-nothing deletes ----------------
+
+def test_delete_event_checks_every_file_before_removing_any(tmp_path):
+    """A mismatch on file 2 must not leave file 1 deleted."""
+    cam, nas = tmp_path / "cam", tmp_path / "nas"
+    archived = _event(cam, nas, "SavedClips", "e1", names=("a.mp4", "b.mp4"))
+    [ev] = cp.verified_events(str(cam), str(nas), archived)
+    ev["files"] = ["a.mp4", "b.mp4"]
+    _, snap = _snap(nas, [ev])
+    size, mtime, head, tail = snap[("SavedClips", "e1", "b.mp4")]
+    snap[("SavedClips", "e1", "b.mp4")] = (size, mtime, "0" * 64, tail)
+    assert cp.delete_event(str(cam), archived, snap, ev) == 0
+    assert (cam / "TeslaCam" / "SavedClips" / "e1" / "a.mp4").exists()
+    assert (cam / "TeslaCam" / "SavedClips" / "e1" / "b.mp4").exists()
+
+
+def test_hold_write_failure_aborts_before_fsck(monkeypatch):
+    calls = _fake_runner(monkeypatch, {"losetup": _R(0, "/dev/loop5\n")})
+    fscked = []
+
+    async def fsck(dev):
+        fscked.append(dev)
+        return cp.FSCK_OK
+
+    async def released(*a, **k):
+        return True
+    monkeypatch.setattr(cp, "_fsck", fsck)
+    monkeypatch.setattr(cp, "set_hold", lambda reason: False)
+    monkeypatch.setattr(cp.music_sync, "_ensure_image_unmounted", released)
+    monkeypatch.setattr(cp, "delete_event", lambda *a: (_ for _ in ()).throw(AssertionError))
+
+    with pytest.raises(RuntimeError, match="fsck not run"):
+        asyncio.run(cp._delete_with_gadget_down([{"bytes": 1}], set(), {}))
+    assert fscked == []
+    # fsck never touched the image, so the car gets its drives back.
+    assert ("bash", [cp.music_sync.GADGET_ENABLE]) in calls
+
+
+def _purge_ready(monkeypatch, tmp_path):
+    """Make cp.run() reach _purge with every external call faked."""
+    from backend.config import settings
+    monkeypatch.setattr(settings, "dev_mode", False)
+    monkeypatch.setitem(da.cam_space, "free_bytes", 1)
+    monkeypatch.setitem(da.cam_space, "total_bytes", 100)
+    monkeypatch.setitem(cp.music_sync._active_sync, "job_id", None)
+    monkeypatch.setitem(da._active_archive, "job_id", None)
+
+    async def no_mount():
+        return False
+
+    async def released(*a, **k):
+        return True
+
+    async def archived_set(db):
+        return set()
+    monkeypatch.setattr(cp, "_mount_nas", no_mount)
+    monkeypatch.setattr(cp, "_archived_set", archived_set)
+    monkeypatch.setattr(cp.music_sync, "_ensure_image_unmounted", released)
+    monkeypatch.setattr(cp.os, "statvfs", lambda p: type("S", (), {"f_bavail": 1, "f_frsize": 1, "f_blocks": 100})())
+    monkeypatch.setattr(da, "ARCHIVE_MOUNT", str(tmp_path / "nas"))
+
+
+def test_verify_timeout_aborts_purge_and_clears_running(monkeypatch, tmp_path):
+    import time
+    calls = _fake_runner(monkeypatch, {})
+    _purge_ready(monkeypatch, tmp_path)
+
+    def hung(*a):
+        time.sleep(0.3)        # a stat() stuck on a dead share
+        return []
+    monkeypatch.setattr(cp, "verified_events", hung)
+    monkeypatch.setattr(cp, "VERIFY_TIMEOUT_SEC", 0.05)
+    monkeypatch.setitem(cp.last_purge, "error", None)
+
+    out = asyncio.run(cp.run())
+    assert "timed out" in out["error"]
+    assert da.purge_active["running"] is False
+    assert ("bash", [cp.music_sync.GADGET_DISABLE]) not in calls
+
+
+def test_gadget_enable_failure_is_reported(monkeypatch, tmp_path):
+    calls = _fake_runner(monkeypatch, {
+        "losetup": _R(0, "/dev/loop5\n"),
+        cp.music_sync.GADGET_ENABLE: _R(3, err="hold file present"),
+    })
+    _purge_ready(monkeypatch, tmp_path)
+    ev = {"event_type": "SavedClips", "event_dir": "e1", "files": ["a.mp4"], "bytes": 10}
+
+    async def snapshot(root, chosen):
+        return chosen, {}
+
+    async def fsck_ok(dev):
+        return cp.FSCK_OK
+    monkeypatch.setattr(cp, "verified_events", lambda *a: [ev])
+    monkeypatch.setattr(cp, "snapshot_nas", snapshot)
+    monkeypatch.setattr(cp, "_fsck", fsck_ok)
+    monkeypatch.setattr(cp, "delete_event", lambda *a: 10)
+
+    out = asyncio.run(cp.run())
+    assert out["events"] == 1
+    assert "enable failed" in out["error"] and "rc=3" in out["error"]
+    assert ("bash", [cp.music_sync.GADGET_ENABLE]) in calls
+
+
+def test_nfs_archive_mount_is_soft(monkeypatch):
+    seen = {}
+
+    async def not_mounted(path):
+        return False
+
+    async def mount_share(**kw):
+        seen.update(kw)
+        return True
+    monkeypatch.setattr(cp.share_browser, "is_mounted", not_mounted)
+    monkeypatch.setattr(cp.share_browser, "mount_share", mount_share)
+    cfg = {"share_type": "nfs", "server": "nas", "share_name": "/dashcam",
+           "username": "", "password": "", "domain": ""}
+    monkeypatch.setattr(da, "_get_archive_share_config", lambda: cfg)
+    assert asyncio.run(cp._mount_nas()) is True
+    assert seen["mount_options"] == "soft,timeo=50,retrans=2"
+    assert seen["read_only"] is True
+
+    cfg["share_type"] = "cifs"
+    asyncio.run(cp._mount_nas())
+    assert seen["mount_options"] == ""
+
+
+def test_purge_waits_for_gadget_lock(monkeypatch):
+    calls = _fake_runner(monkeypatch, {"losetup": _R(0, "/dev/loop5\n")})
+
+    async def fsck_ok(dev):
+        return cp.FSCK_OK
+
+    async def released(*a, **k):
+        return True
+    monkeypatch.setattr(cp, "_fsck", fsck_ok)
+    monkeypatch.setattr(cp.music_sync, "_ensure_image_unmounted", released)
+    monkeypatch.setattr(cp, "delete_event", lambda *a: 1)
+
+    async def scenario():
+        await da.gadget_lock.acquire()
+        task = asyncio.create_task(cp._delete_with_gadget_down([{"bytes": 1}], set(), {}))
+        await asyncio.sleep(0.05)
+        assert calls == []            # blocked: someone else has the gadget down
+        da.gadget_lock.release()
+        return await task
+    assert asyncio.run(scenario()) == (1, 1, None)
+    assert calls[0] == ("bash", [cp.music_sync.GADGET_DISABLE])
+
+
+def test_gadget_toggle_refused_while_lock_held(client):
+    asyncio.run(da.gadget_lock.acquire())
+    try:
+        r = client.post("/api/gadget/toggle", json={"enabled": True})
+        assert r.status_code == 409
+        assert "being written" in r.json()["detail"]
+    finally:
+        da.gadget_lock.release()
+    assert client.post("/api/gadget/toggle", json={"enabled": True}).status_code == 200
+
+
+def test_gadget_toggle_holds_the_lock(monkeypatch):
+    import backend.routers.gadget as gadget
+    from backend.config import settings
+    from backend.models.schemas import GadgetStatus, GadgetToggleRequest
+    monkeypatch.setattr(settings, "dev_mode", False)
+    held = []
+
+    async def run(cmd, args, timeout=None):
+        held.append(da.gadget_lock.locked())
+        return _R()
+
+    async def status():
+        return GadgetStatus()
+    monkeypatch.setattr(gadget.script_runner, "run", run)
+    monkeypatch.setattr(gadget, "get_gadget_status", status)
+    asyncio.run(gadget.toggle_gadget(GadgetToggleRequest(enabled=True)))
+    assert held == [True]
+
+
+class _Upload:
+    """UploadFile stand-in: a purge starts while the body is being read."""
+
+    def __init__(self, data):
+        self.data = data
+
+    async def read(self, n=-1):
+        da.purge_active["running"] = True
+        out, self.data = self.data, b""
+        return out
+
+
+def _chime_env(monkeypatch):
+    import backend.routers.customization as cz
+    from backend.config import settings
+    monkeypatch.setattr(settings, "dev_mode", False)
+    calls = []
+
+    async def run(cmd, args, timeout=None):
+        calls.append((cmd, args, da.gadget_lock.locked()))
+        return _R(1) if cmd == "mountpoint" else _R()
+    monkeypatch.setattr(cz.script_runner, "run", run)
+    monkeypatch.setattr(cz.shutil, "copy2", lambda *a: None)
+    return cz, calls
+
+
+def test_lock_chime_upload_rechecks_purge_after_reading(monkeypatch):
+    from fastapi import HTTPException
+    cz, calls = _chime_env(monkeypatch)
+    monkeypatch.setitem(da.purge_active, "running", False)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(cz.upload_lock_chime(_Upload(b"RIFF\0\0\0\0WAVEfmt ")))
+    assert exc.value.status_code == 409
+    assert calls == []                 # gadget never touched
+
+
+def test_lock_chime_upload_and_remove_run_under_the_lock(monkeypatch):
+    cz, calls = _chime_env(monkeypatch)
+    monkeypatch.setitem(da.purge_active, "running", False)
+
+    class Plain(_Upload):
+        async def read(self, n=-1):
+            out, self.data = self.data, b""
+            return out
+    asyncio.run(cz.upload_lock_chime(Plain(b"RIFF\0\0\0\0WAVEfmt ")))
+    gadget_calls = [c for c in calls if c[0] == "bash"]
+    assert [c[1] for c in gadget_calls] == [[cz.GADGET_DISABLE], [cz.GADGET_ENABLE]]
+    assert all(c[2] for c in gadget_calls)
+
+    calls.clear()
+
+    async def scenario():
+        await da.gadget_lock.acquire()
+        task = asyncio.create_task(cz.remove_lock_chime())
+        await asyncio.sleep(0.05)
+        assert calls == []             # waits for whoever has the gadget down
+        da.gadget_lock.release()
+        return await task
+    assert asyncio.run(scenario())["removed"] is False
+    assert [c[1] for c in calls if c[0] == "bash"] == [[cz.GADGET_DISABLE], [cz.GADGET_ENABLE]]
+
+
+def test_lock_chime_remove_refused_if_purge_started_while_waiting(monkeypatch):
+    from fastapi import HTTPException
+    cz, calls = _chime_env(monkeypatch)
+    monkeypatch.setitem(da.purge_active, "running", False)
+
+    async def scenario():
+        await da.gadget_lock.acquire()
+        task = asyncio.create_task(cz.remove_lock_chime())
+        await asyncio.sleep(0.05)
+        da.purge_active["running"] = True
+        da.gadget_lock.release()
+        return await task
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(scenario())
+    assert exc.value.status_code == 409
+    assert calls == []
+
+
+def test_recovery_skips_when_no_images_exist(monkeypatch, tmp_path):
+    import backend.main as main
+    calls = []
+
+    async def run(cmd, args, timeout=None):
+        calls.append((cmd, args))
+        return _R()
+    monkeypatch.setattr(cp.script_runner, "run", run)
+    (tmp_path / "gadget").mkdir()            # even a leftover unbound gadget is left alone
+    out = asyncio.run(main.recover_gadget_on_startup(
+        gadget_dir=str(tmp_path / "gadget"), backing_dir=str(tmp_path / "empty"),
+    ))
+    assert out == "no_images"
+    assert calls == []
