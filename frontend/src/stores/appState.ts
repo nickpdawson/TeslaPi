@@ -15,6 +15,12 @@ export async function checkSetupStatus(retries = 3): Promise<void> {
         hasExistingConfig: boolean;
         detectedConfig: Record<string, string> | null;
       }>('/setup/status');
+      // A payload without a boolean setupComplete (null, {}, a mocked or proxied
+      // error body) is an invalid response, not a verdict. Treat it like a failed
+      // request so setupComplete never becomes undefined.
+      if (!result || typeof result.setupComplete !== 'boolean') {
+        throw new Error('Invalid /setup/status response');
+      }
       setupComplete.value = result.setupComplete;
       if (result.detectedConfig) {
         setupDetectedConfig.value = result.detectedConfig;
