@@ -53,6 +53,10 @@ class Updater:
     # A "running" status older than this means the runner died without a result
     # (power loss, OOM). It must not block new updates forever.
     STATUS_STALE_SECONDS = 1800
+    # A root-owned update.sh installed by install.sh is preferred over the one
+    # shipped inside the package being applied.
+    INSTALLED_UPDATE_SH = "/opt/teslapi/deploy/update.sh"
+    MOUNTINFO_FILE = "/proc/self/mountinfo"
     SYSTEMD_RUN = "systemd-run"
     SYSTEMCTL = "/bin/systemctl"
     BASH = "/bin/bash"
@@ -200,9 +204,13 @@ class Updater:
         os.replace(tmp, path)
 
     def _reconcile_history(self, data: dict) -> None:
-        """Copy a finished detached result into update history exactly once."""
+        """Copy a finished detached result into update history exactly once, and
+        drop staging left behind by finished runs."""
         state = data["state"]
-        if state not in self._TERMINAL_STATES or data.get("history_recorded"):
+        if state not in self._TERMINAL_STATES:
+            return
+        self._cleanup_finished_runs()
+        if data.get("history_recorded"):
             return
         key = (data.get("unit"), data.get("timestamp"), state)
         if key in self._recorded_results:
@@ -225,6 +233,34 @@ class Updater:
             self._write_persisted_status({**data, "history_recorded": True})
         except Exception as exc:
             logger.warning("Could not mark update status as recorded: %s", exc)
+
+    def _reconcile_persisted(self) -> dict | None:
+        """Read the status file and record a finished result before anyone
+        overwrites it. Returns the (validated) persisted status."""
+        persisted = self._read_persisted_status()
+        if persisted is not None:
+            self._reconcile_history(persisted)
+        return persisted
+
+    def _cleanup_finished_runs(self) -> None:
+        """Remove per-run staging dirs (UPDATE_DIR/<unit>) and the legacy
+        UPDATE_DIR/extract. Only called once the status file is terminal, so no
+        runner is using them. Uploads and downloads live at the top level of
+        UPDATE_DIR and are left alone."""
+        if self._status["in_progress"]:
+            return
+        try:
+            names = os.listdir(self.UPDATE_DIR)
+        except OSError:
+            return
+        for name in names:
+            if name != "extract" and not (
+                    name.startswith("teslapi-updater-") and self._UNIT_RE.match(name)):
+                continue
+            path = os.path.join(self.UPDATE_DIR, name)
+            if os.path.islink(path) or not os.path.isdir(path):
+                continue
+            shutil.rmtree(path, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # Version helpers
@@ -456,7 +492,8 @@ class Updater:
     async def rollback(self) -> bool:
         """Restore the backed-up version.
 
-        Returns True on success.
+        Returns True on success. Raises UpdateBusyError while a detached update
+        is still running.
         """
         if settings.dev_mode:
             self._set_status(True, "rolling_back", 0.5, "Rolling back (dev mode)...")
@@ -464,15 +501,26 @@ class Updater:
             self._set_status(False, None, 0, "Rollback simulated")
             return True
 
-        try:
-            backup = self._validate_backup_dir(self.BACKUP_DIR, must_exist=True)
-        except ValueError as exc:
-            logger.error("Rollback refused: %s", exc)
-            return False
-        if self._persisted_update_running():
-            logger.error("Rollback refused: a detached update is still running")
-            return False
+        async with self._lock:
+            persisted = self._reconcile_persisted()
+            if persisted is not None and persisted["state"] == "running":
+                raise UpdateBusyError("An update is running; rollback refused")
+            try:
+                backup = self._validate_backup_dir(self.BACKUP_DIR, must_exist=True)
+            except ValueError as exc:
+                logger.error("Rollback refused: %s", exc)
+                return False
 
+            self._set_status(True, "rolling_back", 0.5, "Restoring the previous version...")
+            message = "Rollback failed"
+            try:
+                ok, message = await self._rollback_locked(backup)
+                return ok
+            finally:
+                self._set_status(False, None, 1.0 if message.startswith("Rolled back") else 0.0,
+                                 message)
+
+    async def _rollback_locked(self, backup: str) -> tuple[bool, str]:
         from_version = await self.get_current_version()
         rollback_version = "unknown"
         try:
@@ -482,11 +530,12 @@ class Updater:
         except Exception:
             pass
 
+        # Only touch the mount if / is actually read-only now; remounting a
+        # read-write root read-only afterwards would break the running system.
+        root_was_ro = await self._root_is_readonly()
         try:
-            # Remount rw
-            await self._remount_rw()
-
-            # Restore each path
+            if root_was_ro:
+                await self._remount_rw()
             for label, dst in self.INSTALL_PATHS.items():
                 src = self._backup_entry(backup, label)
                 if not os.path.exists(src):
@@ -499,24 +548,23 @@ class Updater:
                     shutil.copytree(src, dst)
                 else:
                     shutil.copy2(src, dst)
-
-            # Remount ro
-            await self._remount_ro()
         except Exception as exc:
             logger.error("Rollback failed: %s", exc)
-            # Best effort to remount ro
-            await self._remount_ro()
-            return False
+            return False, f"Rollback failed: {exc}"
+        finally:
+            if root_was_ro:
+                await self._remount_ro()
 
         # Files are restored. Restart from a transient unit outside this service's
         # cgroup: an in-cgroup `systemctl restart teslapi` kills this process
         # mid-call. Record the result first; the restarted service reads it back.
         unit = self._unit_name("teslapi-rollback")
+        message = f"Rolled back from {from_version} to {rollback_version}."
         try:
             self._write_persisted_status({
                 "state": "rolled_back",
                 "stage": "",
-                "message": f"Rolled back from {from_version} to {rollback_version}.",
+                "message": message,
                 "from_version": from_version,
                 "to_version": rollback_version,
                 "method": "rollback",
@@ -538,12 +586,13 @@ class Updater:
         if res.returncode != 0:
             logger.error("Rollback restored files but could not start the restart unit: %s",
                          res.stderr)
+            message = ("Rollback restored the files but could not restart "
+                       "teslapi.service. Restart it manually.")
             try:
                 self._write_persisted_status({
                     "state": "failed",
                     "stage": "",
-                    "message": ("Rollback restored the files but could not restart "
-                                "teslapi.service. Restart it manually."),
+                    "message": message,
                     "from_version": from_version,
                     "to_version": rollback_version,
                     "method": "rollback",
@@ -552,8 +601,8 @@ class Updater:
                 })
             except Exception as exc:
                 logger.warning("Could not write rollback status: %s", exc)
-            return False
-        return True
+            return False, message
+        return True, message
 
     # ------------------------------------------------------------------
     # Apply update
@@ -579,19 +628,27 @@ class Updater:
 
         to_version = "unknown"
         launched = False
+        busy = False
         try:
-            if self._persisted_update_running():
+            # Record a finished detached result before this run overwrites it.
+            persisted = self._reconcile_persisted()
+            if persisted is not None and persisted["state"] == "running":
+                busy = True
                 raise UpdateBusyError("An update is already running")
 
             tarball = self._validate_tarball_path(tarball_path)
             backup_dir = self._validate_backup_dir(self.BACKUP_DIR, must_exist=False)
 
-            # --- 1. Extract to find the package's own update.sh + version ---
+            # --- 1. Stage into UPDATE_DIR/<unit>; update.sh removes it when done ---
             self._set_status(True, "installing", 0.1, "Checking update package...")
-            extract_dir = os.path.join(self.UPDATE_DIR, "extract")
-            if os.path.exists(extract_dir):
-                shutil.rmtree(extract_dir)
-            os.makedirs(extract_dir, exist_ok=True)
+            unit = self._unit_name("teslapi-updater")
+            run_dir = os.path.join(os.path.realpath(self.UPDATE_DIR), unit)
+            os.makedirs(run_dir)
+            staged = os.path.join(run_dir, os.path.basename(tarball))
+            os.replace(tarball, staged)
+            tarball = staged
+            extract_dir = os.path.join(run_dir, "extract")
+            os.makedirs(extract_dir)
 
             res = await script_runner.run(
                 "tar", ["xzf", tarball, "-C", extract_dir],
@@ -604,7 +661,10 @@ class Updater:
             if not install_sh:
                 raise RuntimeError("install.sh not found in update package")
             pkg_dir = os.path.dirname(install_sh)
-            update_sh = self._validate_staged_file(os.path.join(pkg_dir, "update.sh"))
+            update_sh = self._select_update_sh(pkg_dir)
+            cleanup_dir = None
+            if self._script_supports(update_sh, "--cleanup-dir"):
+                cleanup_dir = os.path.join(self.UPDATE_DIR, unit)
 
             version_file = os.path.join(pkg_dir, "VERSION")
             if os.path.isfile(version_file):
@@ -613,7 +673,6 @@ class Updater:
                     to_version = lines[0]
 
             # --- 2. Hand off to a survivor unit outside teslapi.service ---
-            unit = self._unit_name("teslapi-updater")
             self._write_persisted_status({
                 "state": "running",
                 "stage": "starting",
@@ -627,7 +686,8 @@ class Updater:
             self._set_status(True, "installing", 0.2, f"Starting update to {to_version}...")
             res = await script_runner.run(
                 self.SYSTEMD_RUN,
-                self._updater_unit_argv(unit, update_sh, tarball, backup_dir, method),
+                self._updater_unit_argv(unit, update_sh, tarball, backup_dir, method,
+                                        cleanup_dir),
                 timeout=30,
             )
             if res.returncode != 0:
@@ -665,7 +725,7 @@ class Updater:
                 "rolled_back": False,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
-            if not isinstance(exc, UpdateBusyError):
+            if not busy:
                 try:
                     self._write_persisted_status({
                         "state": "failed",
@@ -685,9 +745,10 @@ class Updater:
             return result
 
         finally:
-            # The runner still needs the tarball and its update.sh/rollback.sh,
-            # so only clean the staging dir when nothing was launched.
-            if not launched:
+            # The runner still needs the tarball and its update.sh/rollback.sh, so
+            # only clean staging when nothing was launched. A busy refusal must not
+            # touch it either: the running update is using it.
+            if not launched and not busy:
                 try:
                     if os.path.exists(self.UPDATE_DIR):
                         shutil.rmtree(self.UPDATE_DIR)
@@ -727,9 +788,10 @@ class Updater:
 
     def _updater_unit_argv(
         self, unit: str, update_sh: str, tarball: str, backup_dir: str, method: str,
+        cleanup_dir: str | None = None,
     ) -> list[str]:
         """argv for systemd-run. Every value is a separate argument; no shell."""
-        return [
+        argv = [
             f"--unit={unit}",
             "--no-block",
             "--collect",
@@ -739,9 +801,10 @@ class Updater:
             "--status-file", self.STATUS_FILE,
             "--method", method,
             "--unit", unit,
-            "--",
-            tarball, backup_dir,
         ]
+        if cleanup_dir:
+            argv += ["--cleanup-dir", cleanup_dir]
+        return argv + ["--", tarball, backup_dir]
 
     async def apply_uploaded_update(self, tarball_path: str) -> dict:
         """Apply an update from an already-saved uploaded tarball.
@@ -800,6 +863,8 @@ class Updater:
                     "message": "Updated from 0.9.0 to 1.0.0",
                 },
             ]
+        # A detached result may have finished without get_status() being polled.
+        self._reconcile_persisted()
         return self._load_history()
 
     def _load_history(self) -> list[dict]:
@@ -1020,6 +1085,42 @@ class Updater:
             raise ValueError("update.sh not found in update package")
         return real
 
+    @staticmethod
+    def _script_supports(path: str, option: str) -> bool:
+        """True if update.sh parses `option` (a case arm like `--status-file)`)."""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read(512 * 1024)
+        except OSError:
+            return False
+        return re.search(rf"^\s*{re.escape(option)}\)", text, re.MULTILINE) is not None
+
+    def _select_update_sh(self, pkg_dir: str) -> str:
+        """Pick the runner: the installed update.sh, else the package's own.
+
+        Whichever is used must parse --status-file. A legacy positional-only
+        update.sh would read "--status-file" as the tarball and STATUS_FILE as
+        the backup dir, then rm -rf and recreate it as a directory.
+        """
+        candidates = []
+        installed = self.INSTALLED_UPDATE_SH
+        if installed and os.path.isfile(installed) and not os.path.islink(installed):
+            candidates.append(installed)
+        staged = os.path.join(pkg_dir, "update.sh")
+        if os.path.isfile(staged):
+            candidates.append(self._validate_staged_file(staged))
+        if not candidates:
+            raise ValueError("update.sh not found in update package")
+        for path in candidates:
+            if self._script_supports(path, "--status-file"):
+                return path
+        raise RuntimeError(
+            "update.sh does not support --status-file (legacy runner): "
+            + ", ".join(candidates)
+            + ". Refusing to start. Apply a package that ships a current update.sh, "
+            "or run deploy/update.sh by hand."
+        )
+
     def _validate_backup_dir(self, path: str, must_exist: bool) -> str:
         """The backup dir is wiped and restored as root: allow only BACKUP_DIR."""
         self._reject_unsafe_path(path, "Backup dir")
@@ -1036,13 +1137,42 @@ class Updater:
                 raise ValueError("Backup has no backend or frontend")
         return real
 
-    @staticmethod
-    def _find_install_sh(extract_dir: str) -> str | None:
+    # Same search as deploy/update.sh: `find -maxdepth 3`, shallowest first,
+    # then by name, so both pick the same install.sh.
+    INSTALL_SH_MAX_DEPTH = 3
+
+    @classmethod
+    def _find_install_sh(cls, extract_dir: str) -> str | None:
         """Locate install.sh inside an extracted tarball directory."""
-        for root, _dirs, files in os.walk(extract_dir):
-            if "install.sh" in files:
-                return os.path.join(root, "install.sh")
-        return None
+        found = []
+        for root, dirs, files in os.walk(extract_dir):
+            rel = os.path.relpath(root, extract_dir)
+            depth = 1 if rel == "." else len(Path(rel).parts) + 1
+            if depth >= cls.INSTALL_SH_MAX_DEPTH:
+                dirs[:] = []
+            if depth > cls.INSTALL_SH_MAX_DEPTH:
+                continue
+            path = os.path.join(root, "install.sh")
+            if "install.sh" in files and os.path.isfile(path) and not os.path.islink(path):
+                found.append((depth, path))
+        return min(found)[1] if found else None
+
+    async def _root_is_readonly(self) -> bool:
+        """True if / is mounted read-only (the `ro` mount option, not the `ro`
+        inside `errors=remount-ro`)."""
+        opts = ""
+        try:
+            with open(self.MOUNTINFO_FILE, encoding="utf-8") as fh:
+                for line in fh:
+                    fields = line.split()
+                    # id parent maj:min root mountpoint options ...; last match wins
+                    if len(fields) > 5 and fields[4] == "/":
+                        opts = fields[5]
+        except OSError:
+            res = await script_runner.run("findmnt", ["-no", "OPTIONS", "/"], timeout=10)
+            if res.returncode == 0 and res.stdout.strip():
+                opts = res.stdout.strip().splitlines()[-1]
+        return "ro" in opts.strip().split(",")
 
     @staticmethod
     async def _remount_rw() -> None:

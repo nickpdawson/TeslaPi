@@ -26,7 +26,7 @@ from backend.config import settings
 from backend.services import script_runner
 from backend.services import updater as updater_mod
 from backend.services.script_runner import ScriptResult
-from backend.services.updater import Updater
+from backend.services.updater import Updater, UpdateBusyError
 
 REPO = Path(__file__).resolve().parents[2]
 UPDATE_SH = REPO / "deploy" / "update.sh"
@@ -73,6 +73,8 @@ def prod(tmp_path, monkeypatch, runner):
     u.BACKUP_DIR = str(tmp_path / "mutable" / "rollback")
     u.STATUS_FILE = str(tmp_path / "mutable" / "update-status.json")
     u.HISTORY_FILE = str(tmp_path / "mutable" / "update-history.json")
+    u.INSTALLED_UPDATE_SH = str(tmp_path / "opt" / "deploy" / "update.sh")  # absent
+    u.MOUNTINFO_FILE = str(tmp_path / "no-mountinfo")  # falls back to findmnt
     version = tmp_path / "opt" / "VERSION"
     version.parent.mkdir(parents=True)
     version.write_text("0.4.0\nabc123\n")
@@ -86,15 +88,29 @@ def prod(tmp_path, monkeypatch, runner):
     return u
 
 
+LEGACY_UPDATE_SH = """#!/bin/bash
+# positional-only runner from before the detached restart
+set -euo pipefail
+TARBALL="$1"
+BACKUP_DIR="$2"
+rm -rf "$BACKUP_DIR"
+mkdir -p "$BACKUP_DIR"
+"""
+
+
 def make_package(dest_dir: Path, name="teslapi-0.5.0.tar.gz", version="0.5.0",
-                 with_update_sh=True) -> Path:
+                 with_update_sh=True, legacy_update_sh=False, with_install_sh=True,
+                 ) -> Path:
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     src = Path(tempfile.mkdtemp(prefix="pkgsrc-", dir=dest_dir.parent))
     pkg = src / "teslapi"
     pkg.mkdir(parents=True)
-    (pkg / "install.sh").write_text("#!/bin/bash\nexit 0\n")
+    if with_install_sh:
+        (pkg / "install.sh").write_text("#!/bin/bash\nexit 0\n")
     (pkg / "VERSION").write_text(f"{version}\ndeadbee\n")
-    if with_update_sh:
+    if legacy_update_sh:
+        (pkg / "update.sh").write_text(LEGACY_UPDATE_SH)
+    elif with_update_sh:
         shutil.copy(UPDATE_SH, pkg / "update.sh")
         shutil.copy(ROLLBACK_SH, pkg / "rollback.sh")
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -154,18 +170,21 @@ def test_apply_launches_detached_systemd_run_unit(prod, runner):
     for flag in ("--no-block", "--collect"):
         assert flag in argv
     cmd = argv[argv.index("/bin/bash"):]
-    staged_update_sh = os.path.realpath(
-        os.path.join(prod.UPDATE_DIR, "extract", "teslapi", "update.sh"))
+    run_dir = os.path.join(os.path.realpath(prod.UPDATE_DIR), unit)
+    staged_update_sh = os.path.join(run_dir, "extract", "teslapi", "update.sh")
+    staged_tarball = os.path.join(run_dir, tarball.name)
     assert cmd[1] == staged_update_sh
     assert cmd[cmd.index("--status-file") + 1] == prod.STATUS_FILE
     assert cmd[cmd.index("--method") + 1] == "github"
     assert cmd[cmd.index("--unit") + 1] == unit
-    assert cmd[-2:] == [os.path.realpath(tarball), os.path.realpath(prod.BACKUP_DIR)]
+    assert cmd[cmd.index("--cleanup-dir") + 1] == os.path.join(prod.UPDATE_DIR, unit)
+    assert cmd[-2:] == [staged_tarball, os.path.realpath(prod.BACKUP_DIR)]
     assert "-c" not in argv
     assert_no_in_cgroup_restart(runner)
 
-    # The runner still needs the tarball and update.sh: staging is kept.
-    assert tarball.exists()
+    # The runner still needs the tarball and update.sh: staging is kept, moved
+    # into the per-run dir that update.sh deletes on exit.
+    assert os.path.isfile(staged_tarball)
     assert os.path.isfile(staged_update_sh)
 
     # Until the runner reports, the persisted status says "running".
@@ -181,7 +200,7 @@ def test_apply_passes_shell_metacharacters_as_one_argv_element(prod, runner):
     result = run(prod.apply_update(str(tarball)))
     assert result["success"] is True
     argv = runner.calls_to("systemd-run")[0]
-    assert os.path.realpath(tarball) in argv
+    assert argv[-2].endswith("/" + name)
     assert "sh" not in argv and "-c" not in argv
 
 
@@ -261,8 +280,9 @@ def test_apply_refused_while_detached_update_running(prod, runner):
     result = run(prod.apply_update(str(tarball)))
     assert result["success"] is False
     assert runner.calls_to("systemd-run") == []
-    # The running status is left alone.
+    # The running status is left alone, and so is the staging dir it uses.
     assert json.loads(Path(prod.STATUS_FILE).read_text())["state"] == "running"
+    assert tarball.exists()
 
 
 def test_uploaded_update_records_upload_method_without_touching_history(prod, runner):
@@ -377,8 +397,10 @@ def test_rollback_refuses_empty_or_missing_backup(prod, runner):
 def test_rollback_refused_while_detached_update_running(prod, runner):
     _seed_backup(prod)
     write_status(prod, state="running", stage="verifying")
-    assert run(prod.rollback()) is False
+    with pytest.raises(UpdateBusyError):
+        run(prod.rollback())
     assert runner.calls == []
+    assert prod.get_status()["in_progress"] is True  # still the runner's status
 
 
 def test_rollback_reports_failure_when_restart_unit_cannot_start(prod, runner):
@@ -615,7 +637,8 @@ def test_update_sh_unhealthy_after_install_rolls_back(sh_env):
     assert st["state"] == "rolled_back"
     assert "failed the health check" in st["message"]
     assert (marks / "rollback").read_text().strip() == str(sh_env["backup"])
-    assert (marks / "restart").exists()
+    # rollback.sh restarts teslapi itself; no second restart when it is healthy.
+    assert not (marks / "restart").exists()
 
 
 @needs_tools
@@ -627,7 +650,7 @@ def test_update_sh_installer_failure_rolls_back(sh_env):
     assert st["state"] == "rolled_back"
     assert "Installer failed (exit 7)" in st["message"]
     assert (sh_env["marks"] / "rollback").exists()
-    assert (sh_env["marks"] / "restart").exists()
+    assert not (sh_env["marks"] / "restart").exists()
 
 
 @needs_tools
@@ -636,6 +659,8 @@ def test_update_sh_rollback_that_stays_unhealthy(sh_env):
     proc = _run_update_sh(sh_env, tarball, install_rc=1, rollback_heals=False)
     assert proc.returncode == 3, proc.stderr
     assert _status(sh_env)["state"] == "rollback_failed"
+    # rollback.sh did not bring it back: one explicit restart, then give up.
+    assert (sh_env["marks"] / "restart").read_text().splitlines() == ["restart"]
 
 
 @needs_tools
@@ -698,3 +723,412 @@ def test_update_sh_keeps_legacy_positional_usage():
     proc = subprocess.run(["bash", str(UPDATE_SH)], capture_output=True, text=True)
     assert proc.returncode == 1
     assert "<tarball_path> <backup_dir>" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: H1-H3, M4-M8, L9-L11
+# ---------------------------------------------------------------------------
+
+def _fake_mountinfo(u: Updater, tmp_path: Path, opts: str) -> None:
+    mi = tmp_path / "mountinfo"
+    mi.write_text(
+        "22 1 179:2 / / " + opts + " shared:1 - ext4 /dev/root rw,errors=remount-ro\n"
+        "23 22 0:5 / /dev rw,nosuid - devtmpfs devtmpfs rw\n")
+    u.MOUNTINFO_FILE = str(mi)
+
+
+def test_apply_busy_refusal_keeps_staging_and_runner_files(prod, runner):
+    """H1: a refused second apply must not delete UPDATE_DIR under the runner."""
+    run_dir = Path(prod.UPDATE_DIR) / "teslapi-updater-20261217120000-1"
+    (run_dir / "extract" / "teslapi").mkdir(parents=True)
+    (run_dir / "extract" / "teslapi" / "update.sh").write_text("in use")
+    write_status(prod, state="running", stage="verifying")
+    tarball = make_package(Path(prod.UPDATE_DIR), name="second.tar.gz")
+
+    result = run(prod.apply_update(str(tarball)))
+
+    assert result["success"] is False
+    assert tarball.exists()
+    assert (run_dir / "extract" / "teslapi" / "update.sh").exists()
+    assert run(prod.get_update_history()) == []
+
+
+def _install_update_sh(prod, content: str | None = None) -> Path:
+    path = Path(prod.INSTALLED_UPDATE_SH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if content is None:
+        shutil.copy(UPDATE_SH, path)
+    else:
+        path.write_text(content)
+    return path
+
+
+def test_apply_prefers_installed_update_sh(prod, runner):
+    """H2: the installed runner wins over the one inside the package."""
+    installed = _install_update_sh(prod)
+    tarball = make_package(Path(prod.UPDATE_DIR))
+    result = run(prod.apply_update(str(tarball)))
+    assert result["success"] is True
+    argv = runner.calls_to("systemd-run")[0]
+    assert argv[argv.index("/bin/bash") + 1] == str(installed)
+
+
+def test_apply_skips_legacy_installed_update_sh_for_current_package_one(prod, runner):
+    _install_update_sh(prod, LEGACY_UPDATE_SH)
+    tarball = make_package(Path(prod.UPDATE_DIR))
+    result = run(prod.apply_update(str(tarball)))
+    assert result["success"] is True
+    argv = runner.calls_to("systemd-run")[0]
+    assert argv[argv.index("/bin/bash") + 1].endswith("/extract/teslapi/update.sh")
+
+
+@pytest.mark.parametrize("installed_legacy", [False, True])
+def test_apply_refuses_legacy_update_sh_without_status_file(prod, runner, installed_legacy):
+    """H2: never hand --status-file to a positional-only update.sh."""
+    if installed_legacy:
+        _install_update_sh(prod, LEGACY_UPDATE_SH)
+    tarball = make_package(Path(prod.UPDATE_DIR), legacy_update_sh=True)
+    result = run(prod.apply_update(str(tarball)))
+    assert result["success"] is False
+    assert "--status-file" in result["message"]
+    assert runner.calls_to("systemd-run") == []
+    assert json.loads(Path(prod.STATUS_FILE).read_text())["state"] == "failed"
+    assert Path(prod.STATUS_FILE).is_file()
+
+
+def test_find_install_sh_depth_matches_update_sh(tmp_path):
+    """H3: depth <= 3 below the extract dir, shallowest first."""
+    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "c" / "install.sh").write_text("too deep")
+    assert Updater._find_install_sh(str(tmp_path)) is None
+    (tmp_path / "a" / "b" / "install.sh").write_text("depth 3")
+    assert Updater._find_install_sh(str(tmp_path)) == str(tmp_path / "a" / "b" / "install.sh")
+    (tmp_path / "z").mkdir()
+    (tmp_path / "z" / "install.sh").write_text("depth 2")
+    assert Updater._find_install_sh(str(tmp_path)) == str(tmp_path / "z" / "install.sh")
+
+
+def test_rollback_holds_lock_and_rejects_busy(prod, runner):
+    """M4: rollback waits for an apply in progress and then sees its status."""
+    _seed_backup(prod)
+
+    async def scenario():
+        await prod._lock.acquire()
+        task = asyncio.create_task(prod.rollback())
+        await asyncio.sleep(0.05)
+        assert not task.done()  # blocked on the lock
+        assert runner.calls == []
+        write_status(prod, state="running", stage="installing")
+        prod._lock.release()
+        with pytest.raises(UpdateBusyError):
+            await task
+
+    run(scenario())
+    assert runner.calls == []
+
+
+def test_rollback_reports_rolling_back_while_restoring(prod, runner, monkeypatch):
+    _seed_backup(prod)
+    seen = []
+    real_copytree = shutil.copytree
+
+    def spy(src, dst, *a, **k):
+        seen.append(prod.get_status())
+        return real_copytree(src, dst, *a, **k)
+
+    monkeypatch.setattr(updater_mod.shutil, "copytree", spy)
+    assert run(prod.rollback()) is True
+    assert seen and all(s["stage"] == "rolling_back" and s["in_progress"] for s in seen)
+    assert prod._status["in_progress"] is False
+
+
+def _mount_calls(runner):
+    return [a for a in runner.calls_to("sudo") if a[:1] == ["mount"]]
+
+
+def test_rollback_leaves_rw_root_alone(prod, runner, tmp_path):
+    """M5: a root that started read-write is never remounted read-only."""
+    _seed_backup(prod)
+    _fake_mountinfo(prod, tmp_path, "rw,relatime")
+    assert run(prod.rollback()) is True
+    assert _mount_calls(runner) == []
+
+
+def test_rollback_restores_ro_root(prod, runner, tmp_path):
+    _seed_backup(prod)
+    _fake_mountinfo(prod, tmp_path, "ro,relatime")
+    assert run(prod.rollback()) is True
+    assert _mount_calls(runner) == [["mount", "-o", "remount,rw", "/"],
+                                    ["mount", "-o", "remount,ro", "/"]]
+
+
+def test_rollback_failed_copy_restores_ro_only_if_it_was_ro(prod, runner, tmp_path, monkeypatch):
+    _seed_backup(prod)
+    _fake_mountinfo(prod, tmp_path, "rw")
+
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(updater_mod.shutil, "copytree", boom)
+    assert run(prod.rollback()) is False
+    assert _mount_calls(runner) == []
+    assert prod.get_status()["in_progress"] is False
+
+
+def test_root_readonly_falls_back_to_findmnt(prod, runner):
+    runner.results["findmnt"] = ScriptResult(0, "ro,relatime,errors=remount-ro\n", "", 0.0)
+    assert run(prod._root_is_readonly()) is True
+    runner.results["findmnt"] = ScriptResult(0, "rw,relatime,errors=remount-ro\n", "", 0.0)
+    assert run(prod._root_is_readonly()) is False
+
+
+def test_terminal_status_cleans_finished_run_dirs(prod):
+    """M6: per-run staging goes once the runner reports; uploads stay."""
+    staging = Path(prod.UPDATE_DIR)
+    old_run = staging / "teslapi-updater-20261217120000-1"
+    (old_run / "extract").mkdir(parents=True)
+    (staging / "extract").mkdir()
+    upload = staging / "incoming.tar.gz"
+    upload.write_text("x")
+
+    write_status(prod, state="running", stage="installing")
+    prod.get_status()
+    assert old_run.exists()  # still in use
+
+    write_status(prod, state="completed")
+    prod.get_status()
+    assert not old_run.exists()
+    assert not (staging / "extract").exists()
+    assert upload.exists()
+
+
+def test_history_reconciles_without_status_poll(prod):
+    """M8: get_update_history() records a finished run nobody polled."""
+    write_status(prod, state="rolled_back", message="Rolled back to 0.4.0.")
+    history = run(prod.get_update_history())
+    assert len(history) == 1
+    assert history[0]["success"] is False
+    assert len(run(prod.get_update_history())) == 1
+
+
+def test_apply_reconciles_previous_result_before_overwriting(prod, runner):
+    """M8: a new apply must not erase the previous run's unrecorded result."""
+    write_status(prod, state="completed", unit="teslapi-updater-20261216120000-1")
+    tarball = make_package(Path(prod.UPDATE_DIR), version="0.6.0")
+    result = run(prod.apply_update(str(tarball)))
+    assert result["success"] is True
+    history = run(prod.get_update_history())
+    assert [h["version"] for h in history] == ["0.5.0"]
+    assert json.loads(Path(prod.STATUS_FILE).read_text())["state"] == "running"
+
+
+def test_rollback_reconciles_previous_result_before_overwriting(prod, runner):
+    _seed_backup(prod)
+    write_status(prod, state="failed", message="Update not started: x")
+    assert run(prod.rollback()) is True
+    history = run(prod.get_update_history())
+    assert [h["method"] for h in history] == ["github", "rollback"]
+
+
+# --- update.sh -------------------------------------------------------------
+
+@needs_tools
+@pytest.mark.parametrize("kind", ["corrupt", "no_install_sh"])
+def test_update_sh_bad_package_keeps_existing_backup(sh_env, kind):
+    """H3: the package is validated before the old backup is touched."""
+    backup = sh_env["backup"]
+    (backup / "backend").mkdir(parents=True)
+    (backup / "backend" / "main.py").write_text("known good")
+    if kind == "corrupt":
+        tarball = sh_env["tmp"] / "pkg" / "broken.tar.gz"
+        tarball.parent.mkdir()
+        tarball.write_text("not a tarball")
+    else:
+        tarball = make_package(sh_env["tmp"] / "pkg", with_install_sh=False)
+
+    proc = _run_update_sh(sh_env, tarball)
+
+    assert proc.returncode == 1, proc.stderr
+    assert (backup / "backend" / "main.py").read_text() == "known good"
+    assert not Path(str(backup) + ".new").exists()
+    assert "Nothing was changed" in _status(sh_env)["message"]
+    assert not (sh_env["marks"] / "install").exists()
+
+
+@needs_tools
+def test_update_sh_replaces_backup_after_good_package(sh_env):
+    backup = sh_env["backup"]
+    (backup / "stale").mkdir(parents=True)
+    tarball = make_package(sh_env["tmp"] / "pkg")
+    proc = _run_update_sh(sh_env, tarball)
+    assert proc.returncode == 0, proc.stderr
+    assert backup.is_dir() and not (backup / "stale").exists()
+    assert not Path(str(backup) + ".new").exists()
+    assert not Path(str(backup) + ".old").exists()
+
+
+@needs_tools
+def test_update_sh_finds_install_sh_two_levels_down(sh_env):
+    """H3: same search depth as updater.py (install.sh at depth 3)."""
+    src = sh_env["tmp"] / "deep-src"
+    pkg = src / "outer" / "teslapi"
+    pkg.mkdir(parents=True)
+    (pkg / "install.sh").write_text("#!/bin/bash\nexit 0\n")
+    (pkg / "VERSION").write_text("0.7.0\n")
+    tarball = sh_env["tmp"] / "pkg" / "deep.tar.gz"
+    tarball.parent.mkdir()
+    with tarfile.open(tarball, "w:gz") as tf:
+        tf.add(src / "outer", arcname="outer")
+    assert Updater._find_install_sh(str(src)) == str(pkg / "install.sh")
+
+    proc = _run_update_sh(sh_env, tarball)
+    assert proc.returncode == 0, proc.stderr
+    assert _status(sh_env)["to_version"] == "0.7.0"
+
+
+def _cleanup_args(sh_env):
+    root = sh_env["tmp"] / "stage-root"
+    run_dir = root / "teslapi-updater-20261217120000-1"
+    (run_dir / "extract").mkdir(parents=True)
+    sh_env["env"]["TESLAPI_STAGING_ROOT"] = str(root)
+    return root, run_dir
+
+
+@needs_tools
+def test_update_sh_removes_cleanup_dir(sh_env):
+    """M6: the runner deletes its own staging dir on exit."""
+    root, run_dir = _cleanup_args(sh_env)
+    (root / "upload.tar.gz").write_text("keep")
+    tarball = make_package(sh_env["tmp"] / "pkg")
+    proc = _run_update_sh(sh_env, tarball, extra_args=("--cleanup-dir", str(run_dir)))
+    assert proc.returncode == 0, proc.stderr
+    assert not run_dir.exists()
+    assert (root / "upload.tar.gz").exists()
+
+
+@needs_tools
+@pytest.mark.parametrize("bad", ["{root}", "{root}/../x/teslapi-updater-20261217120000-1",
+                                 "{root}/sub/teslapi-updater-20261217120000-1",
+                                 "{root}/evil", "/"])
+def test_update_sh_refuses_bad_cleanup_dir(sh_env, bad):
+    root, run_dir = _cleanup_args(sh_env)
+    tarball = make_package(sh_env["tmp"] / "pkg")
+    proc = _run_update_sh(sh_env, tarball,
+                          extra_args=("--cleanup-dir", bad.format(root=root)))
+    assert proc.returncode == 1
+    assert root.exists() and run_dir.exists()
+    assert not (sh_env["marks"] / "install").exists()
+
+
+@needs_tools
+def test_update_sh_sigterm_runs_cleanup(sh_env):
+    """M7: SIGTERM records a result and removes temp dirs."""
+    import signal
+    import time as _time
+
+    root, run_dir = _cleanup_args(sh_env)
+    tmp, marks = sh_env["tmp"], sh_env["marks"]
+    env = dict(sh_env["env"])
+    env["TESLAPI_HEALTH_TIMEOUT"] = "60"
+    env["TESLAPI_INSTALL_CMD"] = _script(tmp / "install-ok.sh", "exit 0")
+    env["TESLAPI_ROLLBACK_CMD"] = _script(tmp / "rb.sh", f'touch "{marks}/rollback"')
+    tarball = make_package(tmp / "pkg")
+    with _HealthServer(sh_env["healthy"]) as srv:  # never healthy
+        env["TESLAPI_HEALTH_URL"] = srv.url
+        proc = subprocess.Popen(
+            ["bash", str(UPDATE_SH), "--status-file", str(sh_env["status"]),
+             "--cleanup-dir", str(run_dir), str(tarball), str(sh_env["backup"])],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = _time.time() + 30
+            while _time.time() < deadline:
+                if sh_env["status"].exists() and _status(sh_env).get("stage") == "verifying":
+                    break
+                _time.sleep(0.1)
+            else:
+                pytest.fail("runner never reached the health check")
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert proc.returncode == 143
+    st = _status(sh_env)
+    assert st["state"] == "failed"
+    assert "exit 143" in st["message"]
+    assert not (tmp / "extract").exists()
+    assert not run_dir.exists()
+    assert not (marks / "rollback").exists()
+
+
+@needs_tools
+def test_update_sh_unwritable_status_does_not_abort_cleanup(sh_env):
+    """M7: a failing write_status must not stop cleanup or leak temp files."""
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    root, run_dir = _cleanup_args(sh_env)
+    status_dir = sh_env["status"].parent
+    status_dir.mkdir(parents=True)
+    status_dir.chmod(0o555)
+    try:
+        bad = sh_env["tmp"] / "pkg" / "broken.tar.gz"
+        bad.parent.mkdir()
+        bad.write_text("not a tarball")
+        proc = _run_update_sh(sh_env, bad, extra_args=("--cleanup-dir", str(run_dir)))
+    finally:
+        status_dir.chmod(0o755)
+    assert proc.returncode == 1, proc.stderr
+    assert "Could not write status file" in proc.stdout + proc.stderr
+    assert not (sh_env["tmp"] / "extract").exists()
+    assert not run_dir.exists()
+    assert list(status_dir.iterdir()) == []
+
+
+@needs_tools
+def test_update_sh_uses_private_mktemp_extract_dir(sh_env):
+    """L10: without the test override the extract dir is a fresh mktemp -d."""
+    env_tmp = sh_env["tmp"] / "tmpdir"
+    env_tmp.mkdir()
+    sh_env["env"].pop("TESLAPI_EXTRACT_DIR")
+    sh_env["env"]["TMPDIR"] = str(env_tmp)
+    marks = sh_env["marks"]
+    tarball = make_package(sh_env["tmp"] / "pkg")
+    proc = _run_update_sh(sh_env, tarball)
+    assert proc.returncode == 0, proc.stderr
+    installed_from = (marks / "install").read_text().strip()
+    assert installed_from.startswith(str(env_tmp) + "/teslapi-update-extract.")
+    assert list(env_tmp.iterdir()) == []  # removed on exit
+
+
+@needs_tools
+def test_update_sh_rejects_zero_health_interval(sh_env):
+    """L11: an interval of 0 would spin curl in a tight loop."""
+    sh_env["env"]["TESLAPI_HEALTH_INTERVAL"] = "0"
+    tarball = make_package(sh_env["tmp"] / "pkg")
+    proc = _run_update_sh(sh_env, tarball)
+    assert proc.returncode == 1
+    assert "TESLAPI_HEALTH_INTERVAL" in _status(sh_env)["message"]
+
+
+@needs_tools
+def test_update_sh_inline_restore_restarts_once(sh_env, tmp_path):
+    """L9: inline restore (no rollback.sh) needs update.sh's own restart."""
+    if os.path.exists("/opt/teslapi") or os.path.exists("/var/www/teslapi"):
+        pytest.skip("inline restore writes to the real install paths")
+    copy_dir = tmp_path / "bare"
+    copy_dir.mkdir()
+    shutil.copy(UPDATE_SH, copy_dir / "update.sh")  # no rollback.sh next to it
+    tmp, marks, healthy = sh_env["tmp"], sh_env["marks"], sh_env["healthy"]
+    env = dict(sh_env["env"])
+    env["TESLAPI_INSTALL_CMD"] = _script(tmp / "inst.sh", "exit 5")
+    env["TESLAPI_RESTART_CMD"] = _script(
+        tmp / "restart2.sh", f'echo restart >> "{marks}/restart"\ntouch "{healthy}"')
+    tarball = make_package(tmp / "pkg")
+    with _HealthServer(healthy) as srv:
+        env["TESLAPI_HEALTH_URL"] = srv.url
+        proc = subprocess.run(
+            ["bash", str(copy_dir / "update.sh"), "--status-file", str(sh_env["status"]),
+             str(tarball), str(sh_env["backup"])],
+            env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 2, proc.stderr
+    assert (marks / "restart").read_text().splitlines() == ["restart"]
