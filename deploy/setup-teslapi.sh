@@ -730,30 +730,12 @@ step_9_install_archive_loop() {
         fi
     done
 
-    # Install systemd service for teslausb (archive daemon)
-    write_progress $step "Installing systemd service..." 0.6
-    if ! $DRY_RUN; then
-        cat > /etc/systemd/system/teslausb.service <<'SVCEOF'
-[Unit]
-Description=TeslaPi Archive Loop
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/root/bin/archiveloop
-Restart=on-failure
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-SVCEOF
-
-        systemctl daemon-reload
-        systemctl enable teslausb.service
-        log "teslausb.service installed and enabled"
+    # Do NOT enable upstream's teslausb.service (archiveloop). teslapi.service's
+    # auto-sync loop archives dashcam clips, and a second archiver would toggle the
+    # same USB gadget underneath it. Disable one left by an older provisioning run.
+    if ! $DRY_RUN && systemctl is-enabled --quiet teslausb.service 2>/dev/null; then
+        systemctl disable --now teslausb.service || true
+        log "teslausb.service disabled (archiving is done by teslapi.service)"
     fi
 
     write_progress $step "Archive loop installed" 1

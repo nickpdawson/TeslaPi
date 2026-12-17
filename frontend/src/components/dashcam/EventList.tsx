@@ -141,6 +141,9 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
                     {ev.archived && (
                       <span class="event-badge archived">Archived</span>
                     )}
+                    {ev.encrypted && (
+                      <span class="event-badge encrypted">Encrypted</span>
+                    )}
                   </div>
                 </div>
               </div>

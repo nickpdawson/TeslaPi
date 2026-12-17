@@ -733,41 +733,17 @@ async def start_new_sync() -> dict:
     reset when re-indexing detects a changed file.
     """
     try:
-        import aiosqlite
-        newer_paths = []
-        async with database.connect(settings.database_path) as db:
-            db.row_factory = aiosqlite.Row
-            if music_sync.prefer_aac_enabled():
-                # A FLAC with an M4A/AAC twin is never copied while the option is on,
-                # so it stays synced=0. Leave it out here, or every "Sync New" would
-                # re-offer its album forever.
-                rows = []
-                async with db.execute(
-                    "SELECT path, artist, album, synced FROM music_files"
-                ) as cursor:
-                    async for row in cursor:
-                        rows.append((row["path"], row["artist"], row["album"], row["synced"]))
-                skip = music_sync.flac_paths_to_skip([r[0] for r in rows])
-                seen = set()
-                for path, artist, album, synced in rows:
-                    if synced or path in skip or (artist, album) in seen:
-                        continue
-                    seen.add((artist, album))
-                    newer_paths.append(f"/{artist}/{album}")
-            else:
-                async with db.execute(
-                    "SELECT DISTINCT '/' || artist || '/' || album as path "
-                    "FROM music_files WHERE synced = 0 GROUP BY artist, album"
-                ) as cursor:
-                    async for row in cursor:
-                        newer_paths.append(row["path"])
+        newer_paths = await music_sync.unsynced_album_paths(settings.database_path)
 
         if not newer_paths:
             return {"job_id": None, "status": "idle", "mode": "new", "note": "No new files to sync"}
 
+        # The album list above only answers "is there anything new?". The job itself
+        # copies exactly the unsynced files, so already-synced tracks in a partly
+        # synced album aren't counted or re-listed.
         job_id = await music_sync.start_sync(
-            paths=newer_paths,
-            mode="selective",
+            paths=[],
+            mode="new",
             db_path=settings.database_path,
         )
         return {"job_id": job_id, "status": "pending", "mode": "new", "paths_count": len(newer_paths)}

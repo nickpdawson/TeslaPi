@@ -14,6 +14,8 @@ router = APIRouter(prefix="/auto-sync")
 class AutoSyncConfig(BaseModel):
     enabled: bool | None = None
     check_interval: int | None = Field(default=None, ge=60, le=86400)
+    music_enabled: bool | None = None
+    purge_enabled: bool | None = None
 
 
 @router.get("/status")
@@ -28,4 +30,6 @@ async def update_auto_sync_config(body: AutoSyncConfig) -> dict:
     return await auto_sync.configure(
         enabled=body.enabled,
         check_interval=body.check_interval,
+        music_enabled=body.music_enabled,
+        purge_enabled=body.purge_enabled,
     )

@@ -206,6 +206,41 @@
   color: var(--color-success);
 }
 
+.event-badge.encrypted {
+  background: var(--color-warning-glow);
+  border-color: rgba(245, 158, 11, 0.3);
+  color: var(--color-warning);
+}
+
+.dashcam-encrypted {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-6);
+  color: var(--color-text);
+  background: var(--color-bg);
+  line-height: 1.5;
+}
+
+.dashcam-encrypted > * + * {
+  margin-top: var(--space-3);
+}
+
+.dashcam-encrypted a {
+  color: var(--color-accent);
+}
+
+.dashcam-encrypted-files {
+  list-style: none;
+  padding: 0;
+}
+
+.dashcam-encrypted-files li {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--color-border);
+}
+
 /* --- Video Grid Layouts --- */
 .video-grid-container {
   flex: 1;

@@ -225,6 +225,39 @@ async def _mark_batch_synced(db_path: str, batch: list[str]) -> None:
             raise
 
 
+async def unsynced_album_paths(db_path: str) -> list[str]:
+    """"/artist/album" for every album with a file not yet on the drive.
+
+    With MUSIC_PREFER_AAC on, a FLAC that has an M4A/AAC twin is never copied, so it
+    stays synced=0 forever; it doesn't count, or "Sync New" (and the auto-sync loop)
+    would re-offer its album on every check.
+    """
+    paths: list[str] = []
+    async with _connect(db_path) as db:
+        if prefer_aac_enabled():
+            rows = []
+            async with db.execute(
+                "SELECT path, artist, album, synced FROM music_files"
+            ) as cursor:
+                async for row in cursor:
+                    rows.append((row[0], row[1], row[2], row[3]))
+            skip = flac_paths_to_skip([r[0] for r in rows])
+            seen = set()
+            for path, artist, album, synced in rows:
+                if synced or path in skip or (artist, album) in seen:
+                    continue
+                seen.add((artist, album))
+                paths.append(f"/{artist}/{album}")
+        else:
+            async with db.execute(
+                "SELECT '/' || artist || '/' || album FROM music_files "
+                "WHERE synced = 0 GROUP BY artist, album"
+            ) as cursor:
+                async for row in cursor:
+                    paths.append(row[0])
+    return paths
+
+
 async def start_sync(
     paths: list[str],
     mode: str,
@@ -234,7 +267,8 @@ async def start_sync(
 
     Args:
         paths: List of paths to sync (artist dirs, album dirs, or individual files).
-        mode: "selective" (sync listed paths) or "full" (sync everything).
+        mode: "selective" (sync listed paths), "new" (every indexed file not yet on
+            the drive; paths ignored) or "full" (rsync the whole share).
         db_path: Path to SQLite database.
 
     Returns:
@@ -242,6 +276,9 @@ async def start_sync(
     """
     if _active_sync["job_id"] is not None:
         raise RuntimeError("A sync is already in progress")
+    from backend.services import dashcam_archive
+    if dashcam_archive.purge_active["running"]:
+        raise RuntimeError("Dashcam space is being freed; try again in a minute")
 
     # Refuse while the library is indexing: a sync marking files synced=1 must not
     # overlap a re-index resetting synced=0 for changed files, or the reset is lost
@@ -268,29 +305,9 @@ async def start_sync(
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA journal_mode=WAL")
 
-            # Calculate total files and bytes for selected paths
-            total_files = 0
-            total_bytes = 0
-
-            if mode == "selective" and paths:
-                for path in paths:
-                    safe_path = path.rstrip("/") + "%"
-                    async with db.execute(
-                        "SELECT COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as sz FROM music_files WHERE path LIKE ?",
-                        (safe_path,),
-                    ) as cursor:
-                        row = await cursor.fetchone()
-                        if row:
-                            total_files += row["cnt"]
-                            total_bytes += row["sz"]
-            else:
-                async with db.execute(
-                    "SELECT COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as sz FROM music_files"
-                ) as cursor:
-                    row = await cursor.fetchone()
-                    if row:
-                        total_files = row["cnt"]
-                        total_bytes = row["sz"]
+            selected = await _select_index_files(db, paths, mode)
+            total_files = len(selected)
+            total_bytes = sum(size for _, size in selected)
 
             cursor = await db.execute(
                 """INSERT INTO music_sync_jobs (status, mode, paths_json, files_total, bytes_total, started_at)
@@ -480,29 +497,9 @@ async def _run_sync_dev(job_id: int, paths: list[str], mode: str, db_path: str) 
     async with _connect(db_path) as db:
         db.row_factory = aiosqlite.Row
 
-        # Get total files for the paths
-        total_files = 0
-        total_bytes = 0
-
-        if mode == "selective" and paths:
-            for path in paths:
-                safe_path = path.rstrip("/") + "%"
-                async with db.execute(
-                    "SELECT COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as sz FROM music_files WHERE path LIKE ?",
-                    (safe_path,),
-                ) as cursor:
-                    row = await cursor.fetchone()
-                    if row:
-                        total_files += row["cnt"]
-                        total_bytes += row["sz"]
-        else:
-            async with db.execute(
-                "SELECT COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as sz FROM music_files"
-            ) as cursor:
-                row = await cursor.fetchone()
-                if row:
-                    total_files = row["cnt"]
-                    total_bytes = row["sz"]
+        selected = await _select_index_files(db, paths, mode)
+        total_files = len(selected)
+        total_bytes = sum(size for _, size in selected)
 
         if total_files == 0:
             total_files = 150
@@ -540,6 +537,41 @@ async def _run_sync_dev(job_id: int, paths: list[str], mode: str, db_path: str) 
     _active_sync["job_id"] = None
 
 
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def _select_index_files(db, paths: list[str], mode: str) -> list[tuple[str, int]]:
+    """Indexed files a job covers, as ``(path, size)`` in a stable order, each once.
+
+    A selection path matches itself (a file) or anything below it (a dir), never a
+    sibling that merely shares the prefix: "/A/Album" must not pull in
+    "/A/Album (Deluxe)". The old bare ``LIKE path%`` did, and with both albums selected
+    every Deluxe track was listed twice — Sync New reported 1.05 TB for a 471 GB library.
+    """
+    if mode == "full" or (mode == "selective" and not paths):
+        queries = [("SELECT path, size_bytes FROM music_files", [])]
+    elif mode == "new":
+        queries = [("SELECT path, size_bytes FROM music_files WHERE synced = 0", [])]
+    else:
+        # One query per selection path: an OR chain over ~1000 albums exceeds
+        # SQLite's expression-depth limit.
+        queries = [
+            (
+                "SELECT path, size_bytes FROM music_files "
+                "WHERE path = ? OR path LIKE ? ESCAPE '\\'",
+                [path.rstrip("/"), _like_escape(path.rstrip("/")) + "/%"],
+            )
+            for path in paths
+        ]
+    files: dict[str, int] = {}
+    for query, args in queries:
+        async with db.execute(query, args) as cursor:
+            async for row in cursor:
+                files[row[0]] = row[1] or 0
+    return sorted(files.items())
+
+
 async def _build_file_list(paths: list[str], mode: str, db_path: str) -> list[str]:
     """Build list of file paths to sync.
 
@@ -548,30 +580,14 @@ async def _build_file_list(paths: list[str], mode: str, db_path: str) -> list[st
     """
     import os
 
-    # Try DB first
     async with _connect(db_path) as db:
-        db.row_factory = aiosqlite.Row
-
-        file_list = []
-        if mode == "selective" and paths:
-            for path in paths:
-                safe_path = path.rstrip("/") + "%"
-                async with db.execute(
-                    "SELECT path FROM music_files WHERE path LIKE ?",
-                    (safe_path,),
-                ) as cursor:
-                    async for row in cursor:
-                        file_list.append(row["path"])
-        else:
-            async with db.execute("SELECT path FROM music_files") as cursor:
-                async for row in cursor:
-                    file_list.append(row["path"])
+        file_list = [path for path, _ in await _select_index_files(db, paths, mode)]
 
     # If DB is empty, scan the filesystem directly
     if not file_list and mode == "selective" and paths:
         logger.info("Music index empty, scanning share directly for %d paths", len(paths))
         for rel_path in paths:
-            full_path = os.path.join(SHARE_MOUNT, rel_path)
+            full_path = os.path.join(SHARE_MOUNT, rel_path.lstrip("/"))
             if os.path.isdir(full_path):
                 for root, _dirs, files in os.walk(full_path):
                     for f in files:
@@ -615,7 +631,11 @@ def _parse_progress2(line: bytes) -> tuple[int, int] | None:
 _STALL_TIMEOUT_SEC = 90.0      # rsync stdout silent for this long → assume wedged
 _RETRY_BACKOFF_SEC = 5.0       # wait between rsync restart attempts
 _MAX_RSYNC_RESTARTS = 50       # cap retries so a truly broken state doesn't loop forever
-_SHARE_WAIT_TIMEOUT_SEC = 3600 # how long we'll wait for the source share to come back
+# How long to wait for the source share to come back. Kept short on purpose: the USB
+# gadget is down for the whole sync, so a long wait after the car drives off leaves it
+# driving with no dashcam (job 31 sat an hour like that on 2026-08-13). The auto-sync
+# loop resumes the job once the car is home again, so giving up early costs nothing.
+_SHARE_WAIT_TIMEOUT_SEC = 120
 
 # A selective sync rsyncs its file list in batches of this many files rather than one
 # giant --files-from. rsync is SILENT during its file-list build (--info=progress2
@@ -1114,12 +1134,12 @@ def _mountinfo_has_target(lines, target: str) -> bool:
     return False
 
 
-async def _image_loop_devices() -> list[str] | None:
-    """Return the loop devices currently backed by the music image, or None if it
+async def _image_loop_devices(image: str = MUSIC_IMAGE) -> list[str] | None:
+    """Return the loop devices currently backed by ``image``, or None if it
     could not be determined. Empty list means none are attached. ``losetup -j``
     exits 0 with empty output when there are no matches; a non-zero exit is an error
     we must not mistake for "no loops"."""
-    res = await script_runner.run("losetup", ["-j", MUSIC_IMAGE], timeout=5)
+    res = await script_runner.run("losetup", ["-j", image], timeout=5)
     if res.returncode != 0:
         # util-linux `losetup -j` exits 0 (with empty output) when there are simply
         # no matches, so a non-zero exit is a real error — binary missing, timeout,
@@ -1134,63 +1154,68 @@ async def _image_loop_devices() -> list[str] | None:
     return devs
 
 
-async def _detach_image_loops(log_ctx: str) -> bool:
-    """Detach every loop device bound to the music image and CONFIRM none remain.
+async def _detach_image_loops(log_ctx: str, image: str = MUSIC_IMAGE) -> bool:
+    """Detach every loop device bound to ``image`` and CONFIRM none remain.
     Returns True only when the image is verified free of loop devices; False on any
     detach failure or if the state can't be confirmed. Safe to call only while the
     gadget is disabled (the gadget owns no loop then). A lingering loop can write
     back to the image, so a False result must block re-presenting it to the car."""
-    devs = await _image_loop_devices()
+    devs = await _image_loop_devices(image)
     if devs is None:
-        logger.warning("%s: could not enumerate loop devices for %s; treating as still attached", log_ctx, MUSIC_IMAGE)
+        logger.warning("%s: could not enumerate loop devices for %s; treating as still attached", log_ctx, image)
         return False
     for dev in devs:
         logger.info("%s: detaching loop %s", log_ctx, dev)
         await script_runner.run("losetup", ["-d", dev], timeout=5)
-    remaining = await _image_loop_devices()
+    remaining = await _image_loop_devices(image)
     if remaining is None:
-        logger.warning("%s: could not verify loop detach for %s; treating as still attached", log_ctx, MUSIC_IMAGE)
+        logger.warning("%s: could not verify loop detach for %s; treating as still attached", log_ctx, image)
         return False
     if remaining:
-        logger.warning("%s: loop device(s) still bound to %s after detach: %s", log_ctx, MUSIC_IMAGE, remaining)
+        logger.warning("%s: loop device(s) still bound to %s after detach: %s", log_ctx, image, remaining)
         return False
     return True
 
 
-async def _ensure_image_unmounted(log_ctx: str = "image release", retries: int = 5) -> bool:
-    """Unmount the music image and POSITIVELY confirm it is gone before the gadget is
+async def _ensure_image_unmounted(
+    log_ctx: str = "image release",
+    retries: int = 5,
+    image: str = MUSIC_IMAGE,
+    mount: str = MUSIC_MOUNT,
+) -> bool:
+    """Unmount ``image`` from ``mount`` and POSITIVELY confirm it is gone before the gadget is
     re-presented. Flushes with ``sync`` and retries; returns True only on a definite
     "not mounted" reading (never on an undeterminable check — that is treated as
     still mounted so we fail safe). Deliberately does NOT use lazy umount — a lazy
     detach can leave writes in flight, exactly the corruption we guard against.
-    Caller must hold ``_image_mount_lock``."""
+    For the music image the caller must hold ``_image_mount_lock``."""
     for i in range(retries):
-        state = _path_mount_state(MUSIC_MOUNT)
+        state = _path_mount_state(mount)
         if state is False:
             # Confirmed unmounted. Only declare it released once we've also verified
             # no loop device is still bound to the image — a lingering loop can write
             # back behind the gadget's back. A detach failure keeps us in the retry
             # loop (and ultimately returns False → gadget stays down).
-            if await _detach_image_loops(log_ctx):
+            if await _detach_image_loops(log_ctx, image):
                 return True
             logger.warning(
                 "%s: %s unmounted but a loop device is still attached (attempt %d/%d)",
-                log_ctx, MUSIC_MOUNT, i + 1, retries,
+                log_ctx, mount, i + 1, retries,
             )
             await asyncio.sleep(1)
             continue
         if state is None:
             logger.warning(
                 "%s: could not determine mount state of %s (attempt %d/%d); treating as still mounted",
-                log_ctx, MUSIC_MOUNT, i + 1, retries,
+                log_ctx, mount, i + 1, retries,
             )
         else:  # definitely mounted — flush and unmount
             await script_runner.run("sync", [], timeout=30)
-            res = await script_runner.run("umount", [MUSIC_MOUNT], timeout=15)
+            res = await script_runner.run("umount", [mount], timeout=15)
             if res.returncode != 0:
                 logger.warning(
                     "%s: umount %s failed (attempt %d/%d): %s",
-                    log_ctx, MUSIC_MOUNT, i + 1, retries, res.stderr,
+                    log_ctx, mount, i + 1, retries, res.stderr,
                 )
         await asyncio.sleep(1)
     return False

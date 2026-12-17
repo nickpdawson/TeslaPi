@@ -1405,3 +1405,31 @@ async def test_dashcam_event_detail_reads_from_db(monkeypatch, tmp_path):
     assert await D._get_event_detail_from_db("sentry__1999-01-01_00-00-00") is None
     # A malformed id returns None too.
     assert await D._get_event_detail_from_db("no-separator") is None
+
+
+async def test_encrypted_event_detail_is_flagged_and_points_at_its_tree(monkeypatch, tmp_path):
+    import sqlite3
+    from backend.config import settings
+    from backend import database
+    from backend.routers import dashcam as D
+
+    dbp = str(tmp_path / "dash.db")
+    monkeypatch.setattr(settings, "database_path", dbp)
+    await database.init_db()
+    con = sqlite3.connect(dbp)
+    con.execute(
+        "INSERT INTO dashcam_archived_clips (event_type, event_dir, clip_file, size_bytes) "
+        "VALUES (?,?,?,?)",
+        ("EncryptedClips/SentryClips", "2026-10-23_18-58-04",
+         "2026-10-23_18-58-04-front.mp4", 100),
+    )
+    con.commit()
+    con.close()
+
+    detail = await D._get_event_detail_from_db("sentry__2026-10-23_18-58-04")
+    assert detail is not None
+    assert detail.encrypted is True
+    assert detail.clips[0].cameras["front"] == (
+        "/api/dashcam/video/EncryptedClips/SentryClips/2026-10-23_18-58-04/"
+        "2026-10-23_18-58-04-front.mp4"
+    )

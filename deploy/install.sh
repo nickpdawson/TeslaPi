@@ -161,6 +161,15 @@ log "Installing systemd service..."
 cp "$SCRIPT_DIR/teslapi.service" /etc/systemd/system/teslapi.service
 systemctl daemon-reload
 
+# teslapi.service's auto-sync loop archives dashcam clips. Older provisioning also
+# enabled upstream's teslausb.service pointing at /root/bin/archiveloop, which was
+# never installed, so it failed and restarted every 10 s forever (8,000+ times a day).
+# A working archiveloop would be worse: a second archiver toggling the same gadget.
+if systemctl is-enabled --quiet teslausb.service 2>/dev/null; then
+    warn "Disabling teslausb.service (TeslaPi archives dashcam clips itself)"
+    systemctl disable --now teslausb.service || warn "Could not disable teslausb.service"
+fi
+
 # Enable and start services
 log "Starting services..."
 systemctl enable teslapi.service

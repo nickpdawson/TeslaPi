@@ -17,6 +17,10 @@ from backend.services import share_browser
 
 logger = logging.getLogger(__name__)
 
+# Set by cam_purge while it owns the cam image read-write (gadget down). Lives here so
+# the archive and music paths can check it without importing cam_purge.
+purge_active: dict = {"running": False}
+
 # Active archive tracking
 _active_archive: dict = {
     "job_id": None,
@@ -24,10 +28,30 @@ _active_archive: dict = {
     "cancelled": False,
 }
 
+# Free space on the cam filesystem as of the last archive pass. The archive job is the
+# only regular reader of the image, so it records this for the purge step and status;
+# the backing file's allocated size says nothing (it's always ~fully allocated).
+cam_space: dict = {"free_bytes": None, "total_bytes": None, "checked_at": None}
+
 CAM_IMAGE = "/backingfiles/cam_disk.bin"
 CAM_MOUNT = "/mnt/cam"
 ARCHIVE_MOUNT = "/mnt/archive"
-ARCHIVE_DIRS = ("SavedClips", "SentryClips")
+# Tesla firmware from mid-2026 encrypts clips and writes them under
+# TeslaCam/EncryptedClips/<type>/ instead of TeslaCam/<type>/; the plain folders then
+# hold only a README. Archive both trees. Encrypted clips keep their EncryptedClips/
+# prefix as the event_type, so they land in a separate tree on the share and can't be
+# mistaken for playable mp4s.
+ENCRYPTED_PREFIX = "EncryptedClips/"
+ARCHIVE_DIRS = (
+    "SavedClips",
+    "SentryClips",
+    ENCRYPTED_PREFIX + "SavedClips",
+    ENCRYPTED_PREFIX + "SentryClips",
+)
+
+
+def is_encrypted_type(event_type: str) -> bool:
+    return event_type.startswith(ENCRYPTED_PREFIX)
 
 
 def _clip_src_path(event_type: str, event_dir: str, clip_file: str) -> str:
@@ -93,6 +117,8 @@ async def start_archive(
     """
     if _active_archive["job_id"] is not None:
         raise RuntimeError("An archive is already in progress")
+    if purge_active["running"]:
+        raise RuntimeError("Dashcam space is being freed; try again in a minute")
 
     # NOTE: the inherited teslausb archiveloop daemon (enabled by default — see
     # teslapi_plan.md "the archive loop is preserved") is the canonical dashcam
@@ -197,6 +223,8 @@ async def _run_archive(job_id: int, delete_after: bool) -> None:
             cam_we_mounted = True
 
         try:
+            _record_cam_space()
+
             # Step 2: Discover unarchived clips
             unarchived = await _discover_unarchived(db_path)
 
@@ -350,6 +378,17 @@ async def _run_archive(job_id: int, delete_after: bool) -> None:
         _active_archive["cancelled"] = False
 
 
+def _record_cam_space() -> None:
+    try:
+        st = os.statvfs(CAM_MOUNT)
+    except OSError as exc:
+        logger.warning("Could not read free space on %s: %s", CAM_MOUNT, exc)
+        return
+    cam_space["free_bytes"] = st.f_bavail * st.f_frsize
+    cam_space["total_bytes"] = st.f_blocks * st.f_frsize
+    cam_space["checked_at"] = datetime.now(timezone.utc).isoformat()
+
+
 async def _run_archive_dev(job_id: int, db_path: str) -> None:
     """Simulate archive with progress updates in dev mode."""
     total_clips = 47
@@ -391,10 +430,18 @@ async def _run_archive_dev(job_id: int, db_path: str) -> None:
 async def _discover_unarchived(db_path: str) -> list[dict]:
     """Scan cam dirs and check DB for already archived clips.
 
-    Only looks at SavedClips/ and SentryClips/ (NOT RecentClips).
+    Looks at SavedClips/ and SentryClips/, plain and encrypted (NOT RecentClips).
     Returns list of dicts with: event_type, event_dir, clip_file, size_bytes.
     """
     unarchived = []
+
+    # One query for everything already archived, instead of a connection per file:
+    # with 23k+ archived clips the per-file lookups held the DB for most of a run.
+    async with database.connect(db_path) as db:
+        async with db.execute(
+            "SELECT event_type, event_dir, clip_file FROM dashcam_archived_clips"
+        ) as cursor:
+            archived = {tuple(row) async for row in cursor}
 
     for event_type in ARCHIVE_DIRS:
         base = os.path.join(CAM_MOUNT, "TeslaCam", event_type)
@@ -410,18 +457,8 @@ async def _discover_unarchived(db_path: str) -> list[dict]:
                 clip_path = os.path.join(event_path, clip_file)
                 if not os.path.isfile(clip_path):
                     continue
-
-                # Check if already archived
-                async with database.connect(db_path) as db:
-                    db.row_factory = aiosqlite.Row
-                    await db.execute("PRAGMA journal_mode=WAL")
-                    async with db.execute(
-                        """SELECT id FROM dashcam_archived_clips
-                           WHERE event_type = ? AND event_dir = ? AND clip_file = ?""",
-                        (event_type, event_dir, clip_file),
-                    ) as cursor:
-                        if await cursor.fetchone():
-                            continue
+                if (event_type, event_dir, clip_file) in archived:
+                    continue
 
                 try:
                     size = os.path.getsize(clip_path)
@@ -450,6 +487,8 @@ async def get_archive_status() -> dict:
         "total_bytes": 0,
         "server_name": "",
         "server_reachable": False,
+        "cam_free_bytes": cam_space["free_bytes"],
+        "cam_total_bytes": cam_space["total_bytes"],
     }
 
     # Get archive server name from config

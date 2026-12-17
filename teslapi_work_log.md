@@ -1787,3 +1787,29 @@ NOTE for the record: a full refresh fundamentally conflicts with dashcam during 
 
 #### (iter 86) Full-refresh job 31 progress note — lock fix holding (2026-08-13 ~17:11)
 Job 31 (resumed 12:35 after the robust lock-tolerance fix) running clean: err None, ZERO 'database is locked' failures — the fix that job 30 needed is holding under sustained load. Progress (synced=1 / bytes): 12:35 resume 2699; 15:27 → 3110/10.9GB; 16:20 → 3457/22.7GB; 17:11 → 3798/34.1GB. ~3.7MB/s recent, 10,887 tracks remaining (~26% done overall). Link latency variable (ping 120-580ms across checks) so throughput fluctuates; still a multi-day completion at this rate. Monitoring on ~50min cadence, auto-resume on interruption; gadget/dashcam recovery armed. No user action needed.
+
+---
+
+### Iteration 87 — field check after 10 weeks: dashcam archiving silently stopped, music never resumed (2026-10-26)
+
+Nick: "This deployment in my tesla still feels very incomplete. Let's get this thing reliable, syncing."
+
+**Live state on the Pi (Debian 13 trixie, still running 0.3.0 / 82c7205 from 2026-08-13; SSH host key had changed, Nick confirmed and it was re-trusted):**
+- **No dashcam clip archived since 2026-07-20.** The auto-sync loop ran every 5 min (job ids up to 39,830) and every run "completed" with 0 clips. Cause: Tesla firmware now encrypts clips and writes them to `TeslaCam/EncryptedClips/{RecentClips,SavedClips,SentryClips}/`; the plain `SavedClips`/`SentryClips` folders hold only `-README_en.txt`. The archiver only scanned the plain folders. 31 encrypted Sentry/Saved events were sitting on the car. Cam filesystem 93% full (7.7 GB free; 68 GB EncryptedClips, 26 GB old plain SavedClips that are already archived).
+- **Music job 31 failed 2026-08-13 22:45** with "music share unreachable for 3600s" (car drove off) and nothing restarted it. ~3,800 of the ~14,700 cleaned-library tracks are on the drive. While it waited that hour the USB gadget stayed down, so the car drove with no dashcam.
+- `teslausb.service` (upstream archiveloop) crash-looped 8,168 times: provisioning enabled it pointing at `/root/bin/archiveloop`, which was never installed.
+- Job 31's totals (30,824 files / 1.05 TB for a 471 GB library) were inflated: selection used `LIKE '<path>%'`, so "/A/Album" also matched "/A/Album (Deluxe)/..." and an album-less "/Art/" matched every artist starting "Art"; overlapping selections listed files more than once.
+
+**Fixes (branch `fix/sync-reliability`, not deployed — car away):**
+- `dashcam_archive`: scan `EncryptedClips/{SavedClips,SentryClips}` too. event_type keeps the `EncryptedClips/` prefix, so they land in `<share>/EncryptedClips/<type>/<event>/`. Discovery loads the archived set in one query instead of one connection per file (23k rows).
+- `dashcam` router + viewer: events carry `encrypted`; the list shows an "Encrypted" badge and the viewer offers the files for download with a pointer to dashcam.tesla.com instead of a player that can't decode them. Event ids are unchanged (`sentry__<dir>` resolves to either tree).
+- `music_sync`: `_select_index_files` — a path matches itself or `path/…` (LIKE wildcards escaped), one query per path (an OR chain over ~1000 albums hits SQLite's expression-depth limit), de-duplicated. Totals come from the same list. New job mode `new` = exactly the unsynced files; `/music/sync/new` uses it. `unsynced_album_paths()` moved from the router into the service.
+- `_SHARE_WAIT_TIMEOUT_SEC` 3600 → 120: after a drive-away the gadget is back within ~4 min (90 s stall + 120 s wait) instead of an hour.
+- `auto_sync`: after the archive check finishes, start a `new` music sync when unsynced music exists and the music share answers. Holds off 30 min after a failed/partial job, 6 h after a partial that copied nothing, and never auto-restarts after a user cancel. Persisted toggle `music_enabled` (default on) in Settings > Auto-sync.
+- `install.sh` disables a leftover `teslausb.service`; `setup-teslapi.sh` no longer enables it.
+
+Tests: backend 142 → 160 (selection rules, new mode, encrypted discovery/detail, resume back-off, toggle persistence); frontend 39 green, `tsc` clean, `deploy/build.sh` OK.
+
+**At-home acceptance (pending, car must be home):** see `deploy/TEST_PLAN_iter87.md`.
+
+**Dashcam auto-purge (Nick: "we probably do want an auto-purge, especially if we can confirm clips are successfully synced"):** new `services/cam_purge.py`, run by the auto-sync loop after the archive pass and before music. Neither TeslaPi nor the car deleted Saved/Sentry events, so the drive only filled. Now, when the archive pass measures <20% free (statvfs of the read-only mount, recorded in `dashcam_archive.cam_space`), it deletes the oldest Saved/Sentry events (plain and encrypted, never RecentClips) until 30% free. An event qualifies only if every file is in `dashcam_archived_clips` AND the NAS copy matches size and mtime (±2 s); each file is re-checked right before it's deleted. Candidates are chosen from a read-only mount with the gadget up; only then: gadget down → `losetup` → fsck (`fsck.exfat -p` / `fsck.vfat -a`, rc 0/1 ok) → rw mount → delete → confirmed unmount + loop detach → gadget up. A failed disable deletes nothing; a failed release leaves the gadget down and records an error (same rule as music). Archive and music starts refuse while it runs. Toggle `purge_enabled` (default on) in Settings > Auto-sync, last result shown there. `music_sync`'s release helpers now take the image/mount as parameters. Tests 160 → 170. The SSH agent forwarded from Ridge dropped mid-session.
