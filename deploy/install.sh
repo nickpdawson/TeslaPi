@@ -115,14 +115,21 @@ cp -r "$SCRIPT_DIR/www/"* /var/www/teslapi/
 # Copy version file
 cp "$SCRIPT_DIR/VERSION" /opt/teslapi/VERSION
 
-# Copy deploy scripts (setup-teslapi.sh and gadget scripts needed for provisioning)
+# Copy deploy scripts: setup-teslapi.sh and the gadget scripts for provisioning,
+# plus update.sh/rollback.sh. The updater runs the installed update.sh when it
+# exists, so later OTA updates use this known-good runner instead of the one
+# inside the incoming package. The tarball has them at the top level; a repo
+# checkout has them under deploy/.
 log "Installing deploy scripts..."
 mkdir -p /opt/teslapi/deploy
-for deploy_script in setup-teslapi.sh teslapi-gadget-enable.sh teslapi-gadget-disable.sh; do
-    if [[ -f "$SCRIPT_DIR/$deploy_script" ]]; then
-        cp "$SCRIPT_DIR/$deploy_script" /opt/teslapi/deploy/
-        chmod +x "/opt/teslapi/deploy/$deploy_script"
-    fi
+for deploy_script in setup-teslapi.sh teslapi-gadget-enable.sh teslapi-gadget-disable.sh \
+                     update.sh rollback.sh; do
+    for src_dir in "$SCRIPT_DIR" "$SCRIPT_DIR/deploy"; do
+        if [[ -f "$src_dir/$deploy_script" ]]; then
+            install -m 0755 "$src_dir/$deploy_script" "/opt/teslapi/deploy/$deploy_script"
+            break
+        fi
+    done
 done
 
 # Install nginx config
