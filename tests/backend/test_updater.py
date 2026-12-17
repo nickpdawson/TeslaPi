@@ -1132,3 +1132,105 @@ def test_update_sh_inline_restore_restarts_once(sh_env, tmp_path):
             env=env, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 2, proc.stderr
     assert (marks / "restart").read_text().splitlines() == ["restart"]
+
+
+# ---------------------------------------------------------------------------
+# Router: UpdateBusyError maps to 409 (teslapi#12)
+# ---------------------------------------------------------------------------
+
+def _raise_busy(*args, **kwargs):
+    async def _coro():
+        raise UpdateBusyError("An update is running; rollback refused")
+    return _coro()
+
+
+def test_rollback_endpoint_returns_409_when_updater_reports_busy(client, monkeypatch):
+    # The router's in_progress pre-check passes; the updater then finds a running
+    # detached update (or a concurrent request won the lock) and raises.
+    monkeypatch.setattr(updater_mod.updater, "get_status", lambda: {"in_progress": False})
+    monkeypatch.setattr(updater_mod.updater, "rollback", _raise_busy)
+    resp = client.post("/api/updates/rollback")
+    assert resp.status_code == 409
+    assert "rollback refused" in resp.json()["detail"]
+
+
+def test_download_and_apply_endpoint_returns_409_when_updater_reports_busy(client, monkeypatch):
+    monkeypatch.setattr(updater_mod.updater, "get_status", lambda: {"in_progress": False})
+    monkeypatch.setattr(updater_mod.updater, "download_and_apply", _raise_busy)
+    resp = client.post("/api/updates/download-and-apply")
+    assert resp.status_code == 409
+
+
+def test_upload_endpoint_returns_409_when_updater_reports_busy(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "allow_unsigned_updates", True)
+    monkeypatch.setattr(updater_mod.updater, "UPDATE_DIR", str(tmp_path / "staging"))
+    monkeypatch.setattr(updater_mod.updater, "get_status", lambda: {"in_progress": False})
+    monkeypatch.setattr(updater_mod.updater, "apply_uploaded_update", _raise_busy)
+    resp = client.post(
+        "/api/updates/upload",
+        files={"file": ("teslapi.tar.gz", b"not-really-a-tarball", "application/gzip")},
+    )
+    assert resp.status_code == 409
+
+
+def test_rollback_endpoint_still_500s_on_plain_failure(client, monkeypatch):
+    async def _fail():
+        return False
+    monkeypatch.setattr(updater_mod.updater, "get_status", lambda: {"in_progress": False})
+    monkeypatch.setattr(updater_mod.updater, "rollback", _fail)
+    resp = client.post("/api/updates/rollback")
+    assert resp.status_code == 500
+
+
+# ---------------------------------------------------------------------------
+# install.sh installs update.sh / rollback.sh for the updater fast-path (teslapi#12)
+# ---------------------------------------------------------------------------
+
+INSTALL_SH = REPO / "deploy" / "install.sh"
+DEPLOY_SCRIPTS = ("setup-teslapi.sh", "teslapi-gadget-enable.sh",
+                  "teslapi-gadget-disable.sh", "update.sh", "rollback.sh")
+
+
+def test_install_sh_syntax():
+    subprocess.run(["bash", "-n", str(INSTALL_SH)], check=True)
+
+
+def _deploy_scripts_block(opt_dir: Path) -> str:
+    """The deploy-scripts section of install.sh, retargeted from /opt/teslapi."""
+    text = INSTALL_SH.read_text()
+    start = text.index("# Copy deploy scripts")
+    end = text.index("# Install nginx config")
+    return text[start:end].replace("/opt/teslapi", str(opt_dir))
+
+
+@pytest.mark.parametrize("layout", ["package", "checkout"])
+def test_install_sh_installs_update_and_rollback_sh(tmp_path, layout):
+    # package = flat tarball layout from build.sh; checkout = scripts under deploy/.
+    src = tmp_path / "src"
+    script_home = src if layout == "package" else src / "deploy"
+    script_home.mkdir(parents=True)
+    for name in DEPLOY_SCRIPTS:
+        (script_home / name).write_text(f"#!/bin/bash\n# {name}\n")
+        (script_home / name).chmod(0o644)
+    opt = tmp_path / "opt"
+    script = (
+        "set -euo pipefail\nlog() { :; }\n"
+        f"SCRIPT_DIR={src}\n" + _deploy_scripts_block(opt)
+    )
+    subprocess.run(["bash", "-c", script], check=True)
+    for name in DEPLOY_SCRIPTS:
+        dest = opt / "deploy" / name
+        assert dest.read_text() == f"#!/bin/bash\n# {name}\n"
+        assert dest.stat().st_mode & 0o777 == 0o755
+
+
+def test_build_sh_packages_update_and_rollback_sh():
+    text = (REPO / "deploy" / "build.sh").read_text()
+    for name in ("update.sh", "rollback.sh"):
+        assert f'cp "$PROJECT_DIR/deploy/{name}" "$BUILD_DIR/teslapi/"' in text
+
+
+def test_installed_update_sh_path_matches_install_sh():
+    # The updater's fast-path only works if install.sh writes where it looks.
+    assert Updater.INSTALLED_UPDATE_SH == "/opt/teslapi/deploy/update.sh"
+    assert "/opt/teslapi/deploy/$deploy_script" in INSTALL_SH.read_text()

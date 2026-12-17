@@ -6,10 +6,17 @@ import os
 from fastapi import APIRouter, HTTPException, Request
 
 from backend.config import settings
-from backend.services.updater import updater
+from backend.services.updater import UpdateBusyError, updater
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/updates")
+
+
+def _busy(exc: UpdateBusyError) -> HTTPException:
+    # The in_progress pre-checks below only see this process's state. A detached
+    # update (or a request that raced past the pre-check) surfaces here instead,
+    # and it means "busy", not a server error.
+    return HTTPException(status_code=409, detail=str(exc))
 
 
 @router.get("/current-version")
@@ -31,7 +38,10 @@ async def download_and_apply() -> dict:
     status = updater.get_status()
     if status["in_progress"]:
         raise HTTPException(status_code=409, detail="An update is already in progress")
-    return await updater.download_and_apply()
+    try:
+        return await updater.download_and_apply()
+    except UpdateBusyError as exc:
+        raise _busy(exc) from exc
 
 
 _MAX_UPLOAD_BYTES = 300 * 1024 * 1024  # 300 MB hard cap (service is memory-limited)
@@ -96,7 +106,10 @@ async def upload_and_apply(request: Request) -> dict:
             os.remove(dest)
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-    return await updater.apply_uploaded_update(dest)
+    try:
+        return await updater.apply_uploaded_update(dest)
+    except UpdateBusyError as exc:
+        raise _busy(exc) from exc
 
 
 @router.post("/rollback")
@@ -106,7 +119,10 @@ async def rollback() -> dict:
     if status["in_progress"]:
         raise HTTPException(status_code=409, detail="An update is already in progress")
 
-    success = await updater.rollback()
+    try:
+        success = await updater.rollback()
+    except UpdateBusyError as exc:
+        raise _busy(exc) from exc
     if success:
         return {"success": True, "message": "Rolled back to previous version"}
     raise HTTPException(status_code=500, detail="Rollback failed — no backup available or restore error")
