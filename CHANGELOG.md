@@ -2,14 +2,115 @@
 
 ## Unreleased
 
+Planned as v0.4.0: music sync and index reliability, dashcam space management,
+Phase 6a UI fixes. Merged on `main`; not yet deployed to the car's Pi.
+
 ### Added
 
+- **Encrypted dashcam clips are archived.** Tesla firmware now writes clips to
+  `TeslaCam/EncryptedClips/<type>/`, and the archiver only scanned the plain folders,
+  so nothing was archived after 2026-07-20. Both trees are scanned; encrypted clips
+  keep their own tree on the share. The viewer flags encrypted events and offers the
+  files for dashcam.tesla.com.
+- **Cam auto-purge (on by default).** When the cam drive drops under 20% free, the
+  oldest Saved/Sentry events are deleted until 30% is free. An event qualifies only
+  when every file is recorded as archived and the NAS copy matches size, mtime and a
+  SHA-256 of its first and last 64 KiB; each file is re-checked before deletion and
+  RecentClips are never touched. Toggle in Settings.
+- **Automatic music re-index.** Auto-sync re-indexes the share when the index is
+  empty, incomplete, or over 24 hours old, with a 2-hour back-off after a failure.
+- **Music auto-resume.** After each archive check, auto-sync starts a "new" music
+  sync when unsynced music exists and the share answers. A user cancel is respected.
+- **`MUSIC_*` share config.** `MUSIC_SERVER`, `MUSIC_SHARE_NAME`, `MUSIC_SHARE_TYPE`,
+  `MUSIC_USER`, `MUSIC_PASSWORD`/`MUSIC_PASS` and `MUSIC_DOMAIN` are read before the
+  archive-share keys. Archive credentials are used for music only when no music
+  credential is set and the music share is on the archive server.
 - **Music format preference (`MUSIC_PREFER_AAC`, off by default).** When on, a FLAC
   is copied only if the source share has no M4A/AAC file with the same base name in
   the same folder. Works for selective, full and "Sync New" syncs, never deletes
   anything from the drive, and is set in **Settings → Network Shares** or via
   `PUT /api/config`. Ported from the retired teslausb-musicsync script without its
   bugs (it deleted every FLAC each run and still copied FLACs next to their M4As).
+- **Persistent header nav** (Dashboard, Dashcam, Music, Files, Network, Settings) with
+  44px targets. Files had no entry point before.
+
+### Fixed — music index
+
+- The idle share-unmount no longer fires during a re-index. It unmounted the share
+  5 minutes in, every remaining artist failed to list, and stale pruning deleted D–Z
+  from the index (on the Pi: 349 of 1,989 artists left).
+- The indexer fails closed: stale rows are pruned only after a walk with no skipped
+  artists, no stat errors and a live mount root. An unreadable or empty mount root
+  over a populated index raises instead of pruning. Each run records whether it was
+  complete, and an incomplete run is not stamped as current.
+- Commits after every artist, so no SQLite write lock is held across a WAN walk.
+- A looping symlink at the top level no longer aborts the whole index.
+
+### Fixed — music sync
+
+- **Endless partial-sync loop.** Jobs #37–#1178 on the Pi ran every 30 minutes, took
+  the USB drives offline and copied nothing, because 54 files deleted from the NAS
+  failed every 50-file batch. A partial batch is now settled file by file: rows for
+  files gone from the share are deleted, files already on the drive at full size are
+  marked synced, only the rest stay unsynced. Only `FileNotFoundError` /
+  `NotADirectoryError` count as gone; other errors (EIO, ESTALE, EACCES, ENOTCONN)
+  prune nothing, and nothing is pruned if the share drops mid-batch.
+- Terminal job records carry real `files_copied` / `bytes_copied`, so a stuck job that
+  moved 0 bytes is detected and backed off for 6 hours.
+- Selective sync runs in bounded batches with a checkpoint per batch, so a large
+  "Sync New" no longer trips the stall watchdog and an interrupted sync resumes.
+- Selection matched prefix siblings ("Album" pulled in "Album (Deluxe)") and counted
+  overlaps twice; "Sync New" sized a 471 GB library at 1.05 TB. Fixed.
+- Sync DB writes use a 30 s busy timeout and tolerate lock contention, so a long sync
+  is not killed by "database is locked".
+- After a drive-away the share wait drops from 3600 s to 120 s, so the car gets its
+  drives back in about 4 minutes.
+
+### Fixed — Music UI
+
+- Partial, failed and interrupted syncs show as such; the On Tesla footer no longer
+  says "Idle" after a bad run.
+- The indexing banner shows artist progress and an amber "incomplete" warning with
+  the backend's message; red "Indexing failed" only when nothing was walked.
+- Library selection keeps the leading `/` so selected paths match the index.
+- Sync and index polls stop on unmount; Sync Selected is disabled while indexing.
+- `music.css` uses margins instead of CSS `gap` (Tesla browser).
+
+### Fixed — gadget and filesystem safety
+
+- `teslapi-gadget-enable.sh` refuses to bind while any backing image is mounted
+  read-write, attached to a read-write loop, unreadable, or a hold file exists.
+- Cam purge reads the NAS before taking the gadget down, runs fsck before writing,
+  and re-presents the drive only after the image is unmounted and loop-free. A
+  killed, timed-out or failed fsck, or a failed release, leaves the gadget down with
+  a hold set. NFS archive mounts are soft with bounded retries and the candidate scan
+  is capped at 120 s, so a dead share records an error instead of hanging.
+- One lock serializes every gadget-down window (purge, lock-chime upload/remove,
+  `/gadget/toggle`); conflicting requests get 409.
+- On startup, a gadget left down by a dead run is re-enabled only when every image is
+  unmounted and loop-free and no hold is set.
+- A clip whose size changed after archiving (copied mid-write) is re-archived.
+- `install.sh` disables the leftover `teslausb.service`, which restarted 8,000+ times
+  a day.
+
+### Fixed — setup wizard and Files (Phase 6a)
+
+- `/setup/complete` errors are shown, and setup is marked complete only after
+  provisioning reports done; a run that stops part-way or never starts is a failure.
+- The Storage step names the target device (path, model, size) and requires a
+  confirmation checkbox before it can be wiped.
+- Files: the folder tree is a drawer on phones (takes focus on open, returns it on close, closes on Escape);
+  touch-cancel no longer opens an entry; uploads in flight are aborted on unmount.
+
+### Tests and CI
+
+- 282 backend + 101 frontend tests at the v0.4.0 merge.
+- New OpenAPI contract tests: `app.openapi()` builds, typed models and the untyped
+  status endpoints keep the snake_case keys the UI reads, and stylesheets are checked
+  for `backdrop-filter` and CSS `gap:`.
+- Fixed a 1-in-16 flake in `test_session_token_roundtrip_and_expiry`.
+- CI: pushes run on `main` only (pull requests on any branch), explicit typecheck
+  step, 200 KB gzipped bundle limit, and a `bash -n` job for `deploy/*.sh`.
 
 ## v0.3.0 — App auth, archived-clip playback, security hardening
 
