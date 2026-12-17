@@ -285,3 +285,18 @@ async def test_reconcile_interrupted_jobs(monkeypatch, tmp_path):
 
     # Idempotent — a second startup reconciles nothing (no running/pending left).
     assert await database.reconcile_interrupted_jobs() == 0
+
+
+def test_select_normalizes_leading_and_trailing_slashes(db_path, client):
+    import asyncio
+    _seed_music(db_path, [
+        ("/Artist/Album/1.flac", "Artist", "Album", 0),
+        ("/Artist/Album/2.flac", "Artist", "Album", 0),
+        ("/Artist/Album (Deluxe)/1.flac", "Artist", "Album (Deluxe)", 0),
+    ])
+    want = ["/Artist/Album/1.flac", "/Artist/Album/2.flac"]
+    for sel in ("Artist/Album", "/Artist/Album", "Artist/Album/", "/Artist/Album/"):
+        got = [p for p, _ in asyncio.run(_select(db_path, [sel], "selective"))]
+        assert got == want, sel
+    one = asyncio.run(_select(db_path, ["Artist/Album/2.flac"], "selective"))
+    assert [p for p, _ in one] == ["/Artist/Album/2.flac"]

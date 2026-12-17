@@ -260,7 +260,12 @@ def browse_paginated(mountpoint: str, path: str = "/", offset: int = 0, limit: i
 def get_music_share_config() -> dict | None:
     """Read music share config from teslausb_setup_variables.conf.
 
-    Looks for music_share_* keys or MUSIC_SHARE_NAME + ARCHIVE_SERVER.
+    Each value comes from the lowercase music_share_* key, then the teslausb
+    MUSIC_* key. The server falls back to ARCHIVE_SERVER. Credentials are taken
+    as a set: the archive's SHARE_USER / SHARE_PASSWORD / SHARE_DOMAIN are used
+    only when no music credential is set at all and the music share lives on the
+    archive server, so archive credentials never go to a different host and are
+    never mixed with a music password.
     Returns dict with: server, share_name, share_type, username, password, domain.
     """
     from backend.services.config_manager import read_config
@@ -269,13 +274,25 @@ def get_music_share_config() -> dict | None:
     if not cfg:
         return None
 
-    # Try music_share_* keys first
-    server = cfg.get("music_share_server") or cfg.get("ARCHIVE_SERVER", "")
+    music_server = cfg.get("music_share_server") or cfg.get("MUSIC_SERVER") or ""
+    archive_server = cfg.get("ARCHIVE_SERVER", "")
+    server = music_server or archive_server
     share_name = cfg.get("music_share_name") or cfg.get("MUSIC_SHARE_NAME", "")
-    share_type = cfg.get("music_share_type", "cifs")
-    username = cfg.get("music_share_user") or cfg.get("SHARE_USER", "")
-    password = cfg.get("music_share_pass") or cfg.get("SHARE_PASSWORD", "")
-    domain = cfg.get("music_share_domain") or cfg.get("SHARE_DOMAIN", "")
+    share_type = cfg.get("music_share_type") or cfg.get("MUSIC_SHARE_TYPE") or "cifs"
+
+    music_user = cfg.get("music_share_user") or cfg.get("MUSIC_USER") or ""
+    music_pass = (
+        cfg.get("music_share_pass") or cfg.get("MUSIC_PASSWORD") or cfg.get("MUSIC_PASS") or ""
+    )
+    music_domain = cfg.get("music_share_domain") or cfg.get("MUSIC_DOMAIN") or ""
+    has_music_creds = bool(music_user or music_pass or music_domain)
+    same_host = not music_server or music_server == archive_server
+    if not has_music_creds and same_host:
+        username = cfg.get("SHARE_USER", "")
+        password = cfg.get("SHARE_PASSWORD", "")
+        domain = cfg.get("SHARE_DOMAIN", "")
+    else:
+        username, password, domain = music_user, music_pass, music_domain
 
     if not server or not share_name:
         return None
