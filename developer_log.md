@@ -1,0 +1,10 @@
+# TeslaPi Developer Log
+
+Append-only coordination bus across sessions, hosts, and agent types. Newest entry at the bottom. Historical iterations 1–87 remain in `teslapi_work_log.md`.
+
+## 2026-12-17 — macOS workstation — Central DevOps Lead (Antigravity)
+Did: Bootstrapped GitLab CE project `shift-human/teslapi` (ID 11, 22 labels, 3 milestones, issues #1–#10), `tools/teslapi_gitlab.py`, `AGENTS.md`, `CLAUDE.md`, `DEVOPS.md`, `pm_decisions.md`, `developer_log.md`, and `.stignore`. Ran live read-only DX on `pi@10.15.9.222` (running `0.3.0 / 3ffec75`) and identified three interlocking root causes for music not syncing / incomplete library: (1) `_schedule_unmount` lazy-unmounts `/mnt/music_share` at 300s mid-index, truncating 1,989 NAS artists at #349 (`Colin Tench Project`, `size_bytes=0`) and deleting D–Z during stale pruning; (2) 1,141 consecutive `partial` sync jobs (#37–#1178) every 30m copying 0 bytes due to 54 vanished Bee Gees files poisoning 50-file batches plus stale `files_copied=46` defeating the 6h stuck backoff; (3) no automatic re-indexing since 2026-08-11, `share_browser.get_music_share_config()` ignoring `MUSIC_SERVER`/`MUSIC_USER`/`MUSIC_PASSWORD`, and Music UI showing "Sync Status: Idle" on partial/failed jobs plus `LibraryTab` stripping leading `/`. Dispatched 5 isolated zero-overlap Claude Code lanes in `~/teslapi-work/`: Lane 1 (#2), Lane 2 (#3), Lane 3 (#4), Lane A adversarial review of `fix/sync-reliability` (#1), and Lane B Phase 6a nav/wizard/touch (#5).
+Why: Establish multi-agent DevOps governance and fix the P0 music sync & completeness outage plus clear the `fix/sync-reliability` merge gate and Phase 6a in parallel.
+State: Governance branch `devops/bootstrap-governance` ready; 5 Claude Code lanes active in `~/teslapi-work/`; baseline tests 170 backend + 39 frontend green on `3ffec75`.
+Next: Receive all 5 lane completions, address any Lane A adversarial findings, verify tests + adversarial reviews across all lanes, merge cleanly onto `main`, push `origin/main`, and verify build/deploy readiness.
+Gates: Baseline pytest 170/170 PASS, vitest 39/39 PASS. Refs: teslapi#1, teslapi#2, teslapi#3, teslapi#4, teslapi#5.
