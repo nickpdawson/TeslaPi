@@ -1,0 +1,20 @@
+# Syncthing ignore patterns for TeslaPi
+.venv
+venv
+frontend/node_modules
+frontend/dist
+dist
+backups
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.DS_Store
+teslausb_setup_variables.conf
+*credentials*
+*.pem
+*.key
