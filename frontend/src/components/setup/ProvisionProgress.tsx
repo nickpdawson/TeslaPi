@@ -30,25 +30,62 @@ export function ProvisionProgress({ onComplete, onError }: ProvisionProgressProp
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
+  // Parents pass fresh callbacks each render; keep them in refs so the poll loop
+  // starts once instead of restarting (and re-firing) on every render.
+  const onCompleteRef = useRef(onComplete);
+  const onErrorRef = useRef(onError);
+  onCompleteRef.current = onComplete;
+  onErrorRef.current = onError;
+
   useEffect(() => {
-    // Poll progress every second
+    let finished = false;
+    // Consecutive polls that saw no run in progress and no finish.
+    let idlePolls = 0;
+    // A slow response must not overlap the next tick, or idlePolls double-counts.
+    let inFlight = false;
+
+    const stop = () => {
+      finished = true;
+      if (pollRef.current) clearInterval(pollRef.current);
+    };
+
     const poll = async () => {
+      if (finished || inFlight) return;
+      inFlight = true;
+      try {
+        await pollOnce();
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const pollOnce = async () => {
       try {
         const data = await get<SetupProvisionProgress>('/setup/provision/progress');
+        if (finished) return;
         setProgress(data);
 
-        // Check for completion
-        if (!data.running && data.overallProgress >= 1 && !data.error) {
-          if (pollRef.current) clearInterval(pollRef.current);
-          onComplete();
-          return;
-        }
-
-        // Check for error
-        if (data.error && !data.running) {
-          if (pollRef.current) clearInterval(pollRef.current);
-          onError(data.error);
-          return;
+        if (!data.running) {
+          if (data.error) {
+            stop();
+            onErrorRef.current(data.error);
+            return;
+          }
+          if (data.overallProgress >= 1) {
+            stop();
+            onCompleteRef.current();
+            return;
+          }
+          // Not running, not finished, no error: cancelled or died. Give a just-started
+          // run a few polls to show up before calling it.
+          idlePolls += 1;
+          if (data.step > 0 || idlePolls >= 3) {
+            stop();
+            onErrorRef.current('Provisioning stopped before it finished.');
+            return;
+          }
+        } else {
+          idlePolls = 0;
         }
       } catch {
         // Ignore transient errors during polling
@@ -57,7 +94,7 @@ export function ProvisionProgress({ onComplete, onError }: ProvisionProgressProp
       // Also fetch log tail
       try {
         const logData = await get<{ log: string }>('/setup/provision/log?lines=15');
-        if (logData.log) {
+        if (!finished && logData.log) {
           setLogLines(logData.log.split('\n').filter((l: string) => l.trim()));
         }
       } catch {
@@ -68,10 +105,8 @@ export function ProvisionProgress({ onComplete, onError }: ProvisionProgressProp
     poll();
     pollRef.current = setInterval(poll, 1500);
 
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, [onComplete, onError]);
+    return stop;
+  }, []);
 
   // Auto-scroll log
   useEffect(() => {

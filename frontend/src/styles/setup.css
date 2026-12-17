@@ -1030,3 +1030,44 @@
     margin-top: var(--space-2);
   }
 }
+
+/* --- Drive wipe confirmation --- */
+.setup-wipe-confirm {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.setup-wipe-confirm--error {
+  border-color: var(--color-error);
+}
+
+.setup-wipe-confirm__box {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  flex-shrink: 0;
+  margin-right: var(--space-3);
+  accent-color: var(--color-error);
+}
+
+.setup-wipe-confirm__text {
+  font-size: var(--text-sm);
+  color: var(--color-text);
+}
+
+.setup-wipe-confirm__error {
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--color-error);
+}
+
+.setup-summary__value--danger {
+  color: var(--color-error);
+}

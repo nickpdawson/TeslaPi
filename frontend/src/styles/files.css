@@ -74,8 +74,9 @@
   font-size: var(--text-sm);
   color: var(--color-text-secondary);
   transition: background var(--transition-fast), color var(--transition-fast);
-  min-height: 36px;
-  min-width: 36px;
+  min-height: 44px;
+  min-width: 44px;
+  justify-content: center;
 }
 
 .fb__tool-btn:hover {
@@ -224,6 +225,7 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  position: relative; /* anchors the mobile tree drawer */
 }
 
 .fb__tree-pane {
@@ -266,6 +268,39 @@
   .fb__divider {
     display: none;
   }
+}
+
+/* Mobile: folder tree as a slide-over drawer inside the file browser. */
+.fb__tree-backdrop {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: rgba(0, 0, 0, 0.45);
+  z-index: 20;
+}
+
+.fb__tree-drawer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 280px;
+  max-width: 85%;
+  overflow-y: auto;
+  background: var(--color-bg-raised);
+  border-right: 1px solid var(--color-border);
+  box-shadow: var(--shadow-card);
+  z-index: 21;
+}
+
+.fb__tree-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
 }
 
 /* --- File Tree --- */
@@ -879,4 +914,17 @@
   .fb__tab {
     padding: var(--space-3) var(--space-4);
   }
+}
+
+/* The drawer only shows on phones/tablets: give tree rows 44px touch targets.
+   Placed after the base tree rules so these win; no flex gap (old Tesla Chromium). */
+.fb__tree-drawer .file-tree__node,
+.fb__tree-drawer .file-tree__node--root {
+  min-height: 44px;
+}
+
+.fb__tree-drawer .file-tree__arrow {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
 }

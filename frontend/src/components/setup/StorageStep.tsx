@@ -20,9 +20,21 @@ interface DetectedDrive {
 interface StorageStepProps {
   config: StorageConfig;
   detectedDrives: DetectedDrive[];
+  /** Device the user agreed to erase (see wipeTargetKey), or null. */
+  wipeConfirmedFor: string | null;
+  onConfirmWipe: (device: string | null) => void;
   onChange: (config: StorageConfig) => void;
   onNext: () => void;
   onBack: () => void;
+}
+
+/**
+ * The drive provisioning will erase. An empty dataDrive means the installer falls
+ * back to its configured default, which still gets wiped, so it needs a confirmation
+ * key of its own.
+ */
+export function wipeTargetKey(dataDrive: string): string {
+  return dataDrive || '(default)';
 }
 
 function parseSizeGB(size: string): number {
@@ -56,7 +68,15 @@ function isRealDrive(drive: DetectedDrive): boolean {
   return true;
 }
 
-export function StorageStep({ config, detectedDrives, onChange, onNext, onBack }: StorageStepProps) {
+export function StorageStep({
+  config,
+  detectedDrives,
+  wipeConfirmedFor,
+  onConfirmWipe,
+  onChange,
+  onNext,
+  onBack,
+}: StorageStepProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -73,6 +93,13 @@ export function StorageStep({ config, detectedDrives, onChange, onNext, onBack }
   const remainingGB = driveCapacityGB - usedGB;
   const usagePct = driveCapacityGB > 0 ? Math.min((usedGB / driveCapacityGB) * 100, 100) : 0;
 
+  const wipeKey = wipeTargetKey(config.dataDrive);
+  const wipeConfirmed = wipeConfirmedFor === wipeKey;
+  const chosenDrive = realDrives.find((d) => d.device === config.dataDrive);
+  const wipeLabel = config.dataDrive
+    ? `${config.dataDrive}${chosenDrive ? ` (${chosenDrive.model || 'unknown model'}, ${chosenDrive.size})` : ''}`
+    : null;
+
   function validate(): boolean {
     const newErrors: Record<string, string> = {};
     if (!config.dataDrive && realDrives.length > 0) {
@@ -84,6 +111,9 @@ export function StorageStep({ config, detectedDrives, onChange, onNext, onBack }
     if (remainingGB < 0 && driveCapacityGB > 0) {
       newErrors.camSize = 'Total exceeds drive capacity. Reduce sizes.';
     }
+    if (!newErrors.dataDrive && !wipeConfirmed) {
+      newErrors.wipe = 'Confirm that this drive can be erased.';
+    }
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   }
@@ -93,8 +123,15 @@ export function StorageStep({ config, detectedDrives, onChange, onNext, onBack }
   }
 
   function selectDrive(device: string) {
+    // A confirmation covers one exact device; picking another one revokes it.
+    if (device !== config.dataDrive) onConfirmWipe(null);
     onChange({ ...config, dataDrive: device });
     if (errors.dataDrive) setErrors({ ...errors, dataDrive: '' });
+  }
+
+  function toggleWipe(checked: boolean) {
+    onConfirmWipe(checked ? wipeKey : null);
+    if (errors.wipe) setErrors({ ...errors, wipe: '' });
   }
 
   return (
@@ -310,9 +347,28 @@ export function StorageStep({ config, detectedDrives, onChange, onNext, onBack }
             <line x1="12" y1="17" x2="12.01" y2="17" />
           </svg>
           <span class="setup-warning__text">
-            The selected drive will be wiped and repartitioned. All existing data on it will be erased.
+            {wipeLabel
+              ? <>Setup will wipe and repartition <strong>{wipeLabel}</strong>. All existing data on it will be erased.</>
+              : 'No drive is selected. Setup will wipe and repartition the drive set in the TeslaPi config. All existing data on it will be erased.'}
           </span>
         </div>
+
+        <label class={`setup-wipe-confirm ${errors.wipe ? 'setup-wipe-confirm--error' : ''}`}>
+          <input
+            type="checkbox"
+            class="setup-wipe-confirm__box"
+            checked={wipeConfirmed}
+            onChange={(e) => toggleWipe((e.target as HTMLInputElement).checked)}
+          />
+          <span class="setup-wipe-confirm__text">
+            {wipeLabel
+              ? <>Erase everything on <strong>{config.dataDrive}</strong></>
+              : 'Erase everything on the configured drive'}
+          </span>
+        </label>
+        {errors.wipe && (
+          <div class="setup-wipe-confirm__error" role="alert">{errors.wipe}</div>
+        )}
       </div>
 
       <div class="setup-nav">

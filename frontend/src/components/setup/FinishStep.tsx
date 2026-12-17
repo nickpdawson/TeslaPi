@@ -1,5 +1,9 @@
 import { useState } from 'preact/hooks';
+import { route } from 'preact-router';
+import { get } from '../../api/client';
+import type { SetupHardwareStatus, SetupProvisionProgress } from '../../api/types';
 import { ProvisionProgress } from './ProvisionProgress';
+import type { SetupCompleteResult } from './SetupWizard';
 
 interface FinishStepProps {
   wifiConfig: { ssid: string; password: string };
@@ -14,8 +18,14 @@ interface FinishStepProps {
     path: string;
     username: string;
   };
-  isSubmitting: boolean;
-  onComplete: () => void;
+  dataDrive: string;
+  targetDrive: { device: string; size: string; model: string } | null;
+  /** The user confirmed erasing dataDrive on the Storage step. */
+  wipeConfirmed: boolean;
+  /** Saves config and starts provisioning; rejects on failure. */
+  onComplete: () => Promise<SetupCompleteResult>;
+  /** Called once provisioning has finished; marks setup complete app-wide. */
+  onFinished: () => void;
   onBack: () => void;
 }
 
@@ -35,49 +45,139 @@ function SkipIcon() {
   );
 }
 
-type FinishPhase = 'review' | 'provisioning' | 'complete' | 'error';
+const NEXT_LINKS = [
+  {
+    href: '/settings',
+    label: 'Set up Home Assistant integration',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z" />
+        <polyline points="9 22 9 12 15 12 15 22" />
+      </svg>
+    ),
+  },
+  {
+    href: '/settings',
+    label: 'Configure notifications',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9" />
+        <path d="M13.73 21a2 2 0 01-3.46 0" />
+      </svg>
+    ),
+  },
+  {
+    href: '/network',
+    label: 'Set up WireGuard VPN',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="2" width="20" height="20" rx="5" ry="5" />
+        <path d="M16 11.37A4 4 0 1112.63 8 4 4 0 0116 11.37z" />
+      </svg>
+    ),
+  },
+];
+
+type FinishPhase = 'review' | 'saving' | 'provisioning' | 'complete' | 'error';
 
 export function FinishStep({
   wifiConfig,
   storageConfig,
   archiveConfig,
-  isSubmitting,
+  dataDrive,
+  targetDrive,
+  wipeConfirmed,
   onComplete,
+  onFinished,
   onBack,
 }: FinishStepProps) {
   const [phase, setPhase] = useState<FinishPhase>('review');
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorStage, setErrorStage] = useState<'save' | 'provision'>('save');
 
   const wifiConfigured = !!wifiConfig.ssid;
   const archiveConfigured = archiveConfig.type !== 'none' && !!archiveConfig.server;
+  const isSubmitting = phase === 'saving';
 
-  const handleComplete = () => {
-    // First, trigger the parent's onComplete which saves config + starts provisioning
-    // Then show the provisioning view
-    onComplete();
-    setPhase('provisioning');
+  const hardwareSetupComplete = async () => {
+    try {
+      const hw = await get<SetupHardwareStatus>('/setup/hardware');
+      return hw.setupComplete === true;
+    } catch {
+      return false;
+    }
   };
 
-  const handleProvisionComplete = () => {
+  const finish = () => {
+    onFinished();
     setPhase('complete');
   };
 
+  const handleComplete = async () => {
+    if (!wipeConfirmed) return;
+    setPhase('saving');
+    setErrorMsg('');
+    try {
+      const result = await onComplete();
+      if (result?.provisioningStarted) {
+        setPhase('provisioning');
+        return;
+      }
+      // provisioningStarted is false both when the hardware is already set up and
+      // when a run was already going. Anything we cannot confirm counts as a failure.
+      let progress: SetupProvisionProgress;
+      try {
+        progress = await get<SetupProvisionProgress>('/setup/provision/progress');
+      } catch {
+        handleProvisionError('Could not check provisioning status. Please try again.');
+        return;
+      }
+      if (progress.error) {
+        handleProvisionError(progress.error);
+        return;
+      }
+      if (progress.running) {
+        setPhase('provisioning');
+        return;
+      }
+      if (progress.overallProgress >= 1 || (await hardwareSetupComplete())) {
+        finish();
+        return;
+      }
+      handleProvisionError('Provisioning did not start. Please try again.');
+    } catch (err) {
+      setErrorStage('save');
+      setErrorMsg(err instanceof Error ? err.message : 'Saving the configuration failed.');
+      setPhase('error');
+    }
+  };
+
   const handleProvisionError = (error: string) => {
+    setErrorStage('provision');
     setErrorMsg(error);
     setPhase('error');
+  };
+
+  const go = (href: string) => (e: MouseEvent) => {
+    // Let the browser handle new-tab and other modified clicks.
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    // preact-router also intercepts anchor clicks; stop it so we route once.
+    e.stopPropagation();
+    route(href);
   };
 
   // --- Provisioning phase ---
   if (phase === 'provisioning') {
     return (
       <ProvisionProgress
-        onComplete={handleProvisionComplete}
+        onComplete={finish}
         onError={handleProvisionError}
       />
     );
   }
 
-  // --- Completion phase ---
+  // --- Completion phase (only reached after provisioning finished) ---
   if (phase === 'complete') {
     return (
       <div class="setup-step">
@@ -93,10 +193,19 @@ export function FinishStep({
           </p>
         </div>
 
+        <div class="setup-links">
+          {NEXT_LINKS.map((l) => (
+            <a key={l.label} href={l.href} class="setup-link" onClick={go(l.href)}>
+              {l.icon}
+              {l.label}
+            </a>
+          ))}
+        </div>
+
         <div class="setup-nav" style={{ justifyContent: 'center' }}>
           <button
             class="setup-nav__btn setup-nav__btn--complete"
-            onClick={() => { window.location.href = '/'; }}
+            onClick={() => route('/', true)}
           >
             Go to Dashboard
           </button>
@@ -109,8 +218,10 @@ export function FinishStep({
   if (phase === 'error') {
     return (
       <div class="setup-step">
-        <h2 class="setup-step__title">Provisioning Error</h2>
-        <div class="setup-warning" style={{ marginBottom: 'var(--space-4)' }}>
+        <h2 class="setup-step__title">
+          {errorStage === 'save' ? 'Setup Failed' : 'Provisioning Error'}
+        </h2>
+        <div class="setup-warning" role="alert" style={{ marginBottom: 'var(--space-4)' }}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="10" />
             <line x1="12" y1="8" x2="12" y2="12" />
@@ -121,17 +232,19 @@ export function FinishStep({
           </div>
         </div>
         <p class="setup-step__description">
-          You can try running the setup again. Check the log output for details on what went wrong.
+          {errorStage === 'save'
+            ? 'The configuration was not saved and setup is not complete. Go back to change your settings, or try again.'
+            : 'Setup is not complete. Check the log output for details, then try again.'}
         </p>
         <div class="setup-nav">
-          <button class="setup-nav__btn setup-nav__btn--back" onClick={onBack}>
+          <button class="setup-nav__btn setup-nav__btn--back" onClick={() => { setPhase('review'); onBack(); }}>
             Back
           </button>
           <button
             class="setup-nav__btn setup-nav__btn--next"
-            onClick={() => setPhase('provisioning')}
+            onClick={handleComplete}
           >
-            Retry Provisioning
+            Try Again
           </button>
         </div>
       </div>
@@ -176,6 +289,12 @@ export function FinishStep({
             {storageConfig.musicSize && ` / Music: ${storageConfig.musicSize}`}
             {' / '}Filesystem: {storageConfig.filesystem.toUpperCase()}
           </div>
+          <div class="setup-summary__value setup-summary__value--danger">
+            Erases: {dataDrive
+              ? `${dataDrive}${targetDrive ? ` (${targetDrive.model || 'unknown model'}, ${targetDrive.size})` : ''}`
+              : 'the drive set in the TeslaPi config'}
+            {!wipeConfirmed && ' (not confirmed, go back to the Storage step)'}
+          </div>
         </div>
 
         {/* Archive */}
@@ -194,32 +313,9 @@ export function FinishStep({
         </div>
       </div>
 
-      <div class="setup-links">
-        <a href="/settings" class="setup-link" onClick={(e) => e.preventDefault()}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z" />
-            <polyline points="9 22 9 12 15 12 15 22" />
-          </svg>
-          Set up Home Assistant integration
-        </a>
-        <a href="/settings" class="setup-link" onClick={(e) => e.preventDefault()}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9" />
-            <path d="M13.73 21a2 2 0 01-3.46 0" />
-          </svg>
-          Configure notifications
-        </a>
-        <a href="/network" class="setup-link" onClick={(e) => e.preventDefault()}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="2" y="2" width="20" height="20" rx="5" ry="5" />
-            <path d="M16 11.37A4 4 0 1112.63 8 4 4 0 0116 11.37z" />
-          </svg>
-          Set up WireGuard VPN
-        </a>
-        <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: 'var(--space-1)', paddingLeft: 'var(--space-1)' }}>
-          These optional features can be configured later from the dashboard.
-        </p>
-      </div>
+      <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginBottom: 'var(--space-4)' }}>
+        Home Assistant, notifications and WireGuard can be set up once setup finishes.
+      </p>
 
       <div class="setup-nav">
         <button class="setup-nav__btn setup-nav__btn--back" onClick={onBack} disabled={isSubmitting}>
@@ -228,7 +324,7 @@ export function FinishStep({
         <button
           class="setup-nav__btn setup-nav__btn--complete"
           onClick={handleComplete}
-          disabled={isSubmitting}
+          disabled={isSubmitting || !wipeConfirmed}
         >
           {isSubmitting ? (
             <>

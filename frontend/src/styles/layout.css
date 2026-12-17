@@ -341,3 +341,122 @@
 .coming-soon p {
   font-size: var(--text-sm);
 }
+
+/* --- Main navigation (in the header row, so --header-height stays valid) --- */
+.app-header__brand {
+  flex-shrink: 0;
+  margin-right: var(--space-3);
+}
+
+.main-nav {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.main-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.main-nav__link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-md);
+  color: var(--color-text-secondary);
+  text-decoration: none;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.main-nav__link + .main-nav__link {
+  margin-left: var(--space-1);
+}
+
+.main-nav__link:hover {
+  color: var(--color-text);
+  background: var(--color-card);
+}
+
+.main-nav__link--active {
+  color: var(--color-accent);
+  background: var(--color-card);
+}
+
+.main-nav__link svg {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+/* Labels only where the row has room (Tesla screen ~1200px, desktop). */
+.main-nav__label {
+  display: none;
+  margin-left: var(--space-2);
+}
+
+@media (min-width: 1024px) {
+  .main-nav__label {
+    display: inline;
+  }
+}
+
+.status-bar {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: var(--space-2);
+  margin-right: var(--space-2);
+}
+
+.app-header__actions {
+  flex-shrink: 0;
+}
+
+.status-bar__dot {
+  margin-right: var(--space-2);
+}
+
+/* Phones: drop the brand and status text so all six nav targets fit. */
+@media (max-width: 599px) {
+  .status-bar__label {
+    display: none;
+  }
+  .status-bar__dot {
+    margin-right: 0;
+  }
+}
+
+@media (max-width: 479px) {
+  .app-header__brand {
+    display: none;
+  }
+  /* 360px budget: 8 padding + 6x44 links + 5x2 gaps + 16 status + 2 + 44 toggle = 344. */
+  .app-header__inner {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  .main-nav__link {
+    padding: 0;
+  }
+  .main-nav__link + .main-nav__link {
+    margin-left: 2px;
+  }
+  .status-bar {
+    margin-left: 4px;
+    margin-right: 4px;
+  }
+  .app-header__actions > * + * {
+    margin-left: 2px;
+  }
+}

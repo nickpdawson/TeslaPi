@@ -1,10 +1,9 @@
 import { useState, useEffect } from 'preact/hooks';
-import { route } from 'preact-router';
 import { get, post } from '../../api/client';
 import { setupComplete, setupDetectedConfig } from '../../stores/appState';
 import { WelcomeStep } from './WelcomeStep';
 import { WiFiStep } from './WiFiStep';
-import { StorageStep } from './StorageStep';
+import { StorageStep, wipeTargetKey } from './StorageStep';
 import { ArchiveStep } from './ArchiveStep';
 import { FinishStep } from './FinishStep';
 
@@ -17,12 +16,17 @@ interface DetectedDrive {
   model: string;
 }
 
+export interface SetupCompleteResult {
+  provisioningStarted?: boolean;
+  message?: string;
+}
+
 export function SetupWizard(_props: { path?: string }) {
   const [currentStep, setCurrentStep] = useState(1);
   const [hasExistingConfig, setHasExistingConfig] = useState(false);
   const [detectedDrives, setDetectedDrives] = useState<DetectedDrive[]>([]);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [showSuccess, setShowSuccess] = useState(false);
+  // The device the user explicitly agreed to erase. Changing the drive clears it.
+  const [wipeConfirmedFor, setWipeConfirmedFor] = useState<string | null>(null);
 
   // Step configs
   const [wifiConfig, setWifiConfig] = useState({ ssid: '', password: '' });
@@ -117,55 +121,27 @@ export function SetupWizard(_props: { path?: string }) {
     }
   }
 
-  async function handleComplete() {
-    setIsSubmitting(true);
+  const wipeConfirmed = wipeConfirmedFor === wipeTargetKey(storageConfig.dataDrive);
 
-    try {
-      await post('/setup/complete', {
-        wifi: wifiConfig.ssid ? wifiConfig : null,
-        storage: storageConfig,
-        archive: archiveConfig.type !== 'none' ? archiveConfig : { type: 'none' },
-      });
-
-      setupComplete.value = true;
-      setShowSuccess(true);
-
-      // Redirect to dashboard after a brief success animation
-      setTimeout(() => {
-        route('/', true);
-      }, 2000);
-    } catch (err) {
-      // Even if the write fails, mark setup as complete in the UI
-      // so the user can proceed to the dashboard
-      setupComplete.value = true;
-      setShowSuccess(true);
-      setTimeout(() => {
-        route('/', true);
-      }, 2000);
-    } finally {
-      setIsSubmitting(false);
+  // Saves the config and starts provisioning. Throws on failure so FinishStep can show
+  // the error; setup is only marked complete once provisioning has finished
+  // (handleFinished), never here.
+  async function handleComplete(): Promise<SetupCompleteResult> {
+    if (!wipeConfirmed) {
+      throw new Error('Confirm the drive to erase on the Storage step before starting setup.');
     }
+    return post<SetupCompleteResult>('/setup/complete', {
+      wifi: wifiConfig.ssid ? wifiConfig : null,
+      storage: storageConfig,
+      archive: archiveConfig.type !== 'none' ? archiveConfig : { type: 'none' },
+    });
   }
 
-  if (showSuccess) {
-    return (
-      <div class="setup-wizard">
-        <div class="setup-wizard__container">
-          <div class="setup-success">
-            <div class="setup-success__circle">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style={{ strokeDasharray: 60 }}>
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            </div>
-            <h2 class="setup-success__title">Setup Complete</h2>
-            <p class="setup-success__message">
-              TeslaPi is ready to use. Redirecting to dashboard...
-            </p>
-          </div>
-        </div>
-      </div>
-    );
+  function handleFinished() {
+    setupComplete.value = true;
   }
+
+  const targetDrive = detectedDrives.find((d) => d.device === storageConfig.dataDrive) || null;
 
   return (
     <div class="setup-wizard">
@@ -221,6 +197,8 @@ export function SetupWizard(_props: { path?: string }) {
           <StorageStep
             config={storageConfig}
             detectedDrives={detectedDrives}
+            wipeConfirmedFor={wipeConfirmedFor}
+            onConfirmWipe={setWipeConfirmedFor}
             onChange={setStorageConfig}
             onNext={goNext}
             onBack={goBack}
@@ -242,8 +220,11 @@ export function SetupWizard(_props: { path?: string }) {
             wifiConfig={wifiConfig}
             storageConfig={storageConfig}
             archiveConfig={archiveConfig}
-            isSubmitting={isSubmitting}
+            dataDrive={storageConfig.dataDrive}
+            targetDrive={targetDrive}
+            wipeConfirmed={wipeConfirmed}
             onComplete={handleComplete}
+            onFinished={handleFinished}
             onBack={goBack}
           />
         )}
