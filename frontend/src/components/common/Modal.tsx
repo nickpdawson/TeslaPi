@@ -14,6 +14,15 @@ interface ModalProps {
   pending?: boolean;
 }
 
+const FOCUSABLE =
+  'button, [href], input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
+
+function getFocusables(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
 export function Modal({
   open,
   onClose,
@@ -35,16 +44,21 @@ export function Modal({
     }
     if (e.key === 'Tab' && cardRef.current) {
       // Trap focus within the dialog.
-      const focusables = Array.from(
-        cardRef.current.querySelectorAll<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => !el.hasAttribute('disabled'));
-      if (focusables.length === 0) return;
+      const card = cardRef.current;
+      const focusables = getFocusables(card);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        card.focus();
+        return;
+      }
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const active = document.activeElement;
-      if (e.shiftKey && active === first) {
+      // Focus escaped the card (e.g. a click on the overlay while pending): pull it back.
+      if (!active || !card.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && (active === first || active === card)) {
         e.preventDefault();
         last.focus();
       } else if (!e.shiftKey && active === last) {
@@ -68,14 +82,21 @@ export function Modal({
     document.body.style.overflow = 'hidden';
     const raf = requestAnimationFrame(() => {
       const card = cardRef.current;
-      const focusable = card?.querySelector<HTMLElement>('button:not([disabled])');
-      (focusable ?? card)?.focus();
+      if (!card) return;
+      // First enabled form field in the body (so a form modal starts typing in its
+      // first field), else the first button (Cancel on a confirm), else the card.
+      const field = card.querySelector<HTMLElement>(
+        '.modal-body input:not([disabled]):not([type="hidden"]), .modal-body select:not([disabled]), .modal-body textarea:not([disabled])',
+      );
+      const button = card.querySelector<HTMLElement>('button:not([disabled])');
+      (field ?? button ?? card).focus();
     });
     return () => {
       cancelAnimationFrame(raf);
       document.body.style.overflow = '';
       // Return focus to whatever opened the modal.
-      previouslyFocused.current?.focus?.();
+      const prev = previouslyFocused.current;
+      if (prev && prev.isConnected) prev.focus?.();
     };
   }, [open]);
 
@@ -97,9 +118,10 @@ export function Modal({
           {children}
         </div>
         <div class="modal-actions">
-          <button class="btn btn--ghost" onClick={onClose} disabled={pending}>Cancel</button>
+          <button type="button" class="btn btn--ghost" onClick={onClose} disabled={pending}>Cancel</button>
           {onConfirm && (
             <button
+              type="button"
               class={`btn ${danger ? 'btn--danger' : 'btn--primary'}`}
               onClick={onConfirm}
               disabled={pending}

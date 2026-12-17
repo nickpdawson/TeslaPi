@@ -84,7 +84,9 @@ select {
   --color-border-hover: rgba(255, 255, 255, 0.14);
   --color-text: #e2e8f0;
   --color-text-secondary: #94a3b8;
-  --color-text-muted: #64748b;
+  /* WCAG AA (>= 4.5:1): 5.5 on --color-bg, 5.0 on --color-card, 4.6 on card-hover.
+     The old #64748b measured 3.4-4.1. */
+  --color-text-muted: #7c8aa0;
 
   /* Accent & Semantic */
   --color-accent: #3b82f6;
@@ -167,7 +169,9 @@ select {
   --color-border-hover: rgba(0, 0, 0, 0.14);
   --color-text: #0f172a;
   --color-text-secondary: #475569;
-  --color-text-muted: #94a3b8;
+  /* WCAG AA: 5.2 on --color-bg, 5.4 on --color-card, 5.0 on card-hover.
+     The old #94a3b8 measured 2.3-2.6. */
+  --color-text-muted: #5b6b82;
 
   --color-accent: #2563eb;
   --color-accent-hover: #1d4ed8;
@@ -420,17 +424,29 @@ select {
 }
 
 /* --- Reduced motion --- */
-/* Respect the OS "reduce motion" setting: collapse animations/transitions to
-   near-instant (keeps state changes functional without motion). The dashboard
-   hero ring, spinners, and card transitions all animate, so this is global. */
+/* Respect the OS "reduce motion" setting. Looping animations (hero ring rotate/pulse,
+   spinners, skeleton shimmer) are switched off outright; one-shot animations and
+   transitions collapse to near-instant so state changes still land. !important is
+   needed to beat the hero ring's inline animation style. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+    animation-delay: 0s !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
+  }
+
+  .animate-pulse,
+  .animate-spin,
+  .skeleton,
+  .spinner,
+  .status-ring__arc,
+  .status-ring__pulse {
+    animation: none !important;
   }
 }
 

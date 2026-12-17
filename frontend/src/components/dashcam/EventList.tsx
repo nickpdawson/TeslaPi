@@ -16,6 +16,12 @@ const TYPE_LABELS: Record<string, string> = {
   track: 'Track',
 };
 
+// useDashcamPlayback binds Space on document to play/pause. A native button still
+// activates on Space; stopping the bubble keeps that keypress from also toggling video.
+function keepSpaceLocal(e: KeyboardEvent) {
+  if (e.key === ' ' || e.key === 'Spacebar') e.stopPropagation();
+}
+
 const FILTER_OPTIONS = [
   { value: '', label: 'All' },
   { value: 'sentry', label: 'Sentry' },
@@ -89,12 +95,15 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
     <>
       <div class="event-list-header">
         <h2>Dashcam Events</h2>
-        <div class="event-filter-bar">
+        {/* Native <button>s: Enter and Space activate them without extra handlers. */}
+        <div class="event-filter-bar" role="group" aria-label="Filter events by type">
           {FILTER_OPTIONS.map(opt => (
             <button
               key={opt.value}
+              type="button"
               class={`event-filter-btn${filter === opt.value ? ' active' : ''}`}
               onClick={() => setFilter(opt.value)}
+              onKeyDown={keepSpaceLocal}
               aria-pressed={filter === opt.value}
             >
               {opt.label}
@@ -110,8 +119,16 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
             <div class="skeleton" style={{ height: '48px' }} />
           </div>
         )}
-        {error && (
-          <div class="p-4 text-center text-error text-sm">{error}</div>
+        {/* While a retry is in flight the skeleton shows instead, so Retry can't stack requests. */}
+        {error && !loading && (
+          <div class="p-4 text-center text-error text-sm" role="alert">
+            {error}
+            <div style={{ marginTop: 'var(--space-2)' }}>
+              <button type="button" class="event-filter-btn" onClick={() => fetchEvents()} onKeyDown={keepSpaceLocal}>
+                Retry
+              </button>
+            </div>
+          </div>
         )}
         {!loading && !error && events.length === 0 && (
           <div class="p-4 text-center text-muted text-sm">No events found</div>
@@ -126,7 +143,14 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
                 onClick={() => onSelect(ev)}
                 role="button"
                 tabIndex={0}
-                onKeyDown={(e) => { if (e.key === 'Enter') onSelect(ev); }}
+                aria-pressed={selectedId === ev.id}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                    e.preventDefault();  // Space would otherwise scroll the list
+                    e.stopPropagation(); // and reach the document-level play/pause shortcut
+                    onSelect(ev);
+                  }
+                }}
               >
                 <div class={`event-type-icon ${ev.type}`}>
                   {TYPE_ICONS[ev.type] ?? '?'}

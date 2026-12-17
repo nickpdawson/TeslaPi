@@ -23,11 +23,15 @@ function getRingColor(status: TeslaPiStatus): string {
   if (status.state === 'error') return 'var(--color-error)';
   if (status.state === 'offline' || status.archive.status === 'unreachable') return 'var(--color-warning)';
   if (status.state === 'archiving' || status.state === 'syncing') return 'var(--color-accent)';
+  // 'connecting' is not a SystemState yet; handled so the ring is right when the backend sends it.
+  if ((status.state as string) === 'connecting') return 'var(--color-accent)';
   return 'var(--color-success)';  // connected / idle
 }
 
+// Full status sentence shown beside the ring (and read by screen readers).
 export function getRingLabel(status: TeslaPiStatus): string {
-  switch (status.state) {
+  switch (status.state as string) {
+    case 'connecting': return 'Connecting...';
     case 'archiving': return 'Archiving';
     case 'syncing': return 'Syncing';
     case 'error': return 'Error';
@@ -39,10 +43,35 @@ export function getRingLabel(status: TeslaPiStatus): string {
   return 'All Systems Go';  // idle
 }
 
+// One short word that fits on a single line inside the ring (SOL-027: "All Systems
+// Go" wrapped to three lines in the 100px ring). The full label sits beside it.
+export function getRingShortLabel(status: TeslaPiStatus): string {
+  switch (status.state as string) {
+    case 'connecting': return 'Connecting';
+    case 'archiving': return 'Archiving';
+    case 'syncing': return 'Syncing';
+    case 'error': return 'Error';
+    case 'offline': return 'Offline';
+  }
+  if (status.archive.status === 'unreachable') return 'Warning';
+  if (status.state === 'connected') return 'Online';
+  return 'Ready';
+}
+
+// Only work in progress moves. Idle/connected are steady states: a ring that pulses
+// forever reads as "busy" and is the motion reduced-motion users asked not to see.
+// 'connecting' is listed for when the backend reports it; it is not a SystemState yet.
+const TRANSIENT_STATES: ReadonlySet<string> = new Set(['archiving', 'syncing', 'connecting']);
+
+export function isRingAnimating(state: string): boolean {
+  return TRANSIENT_STATES.has(state);
+}
+
 export function StatusHero({ status }: StatusHeroProps) {
   const ringColor = getRingColor(status);
   const ringLabel = getRingLabel(status);
-  const isAnimating = status.state === 'archiving' || status.state === 'syncing';
+  const shortLabel = getRingShortLabel(status);
+  const isAnimating = isRingAnimating(status.state);
 
   return (
     <div class="card card--full" style={{ overflow: 'visible' }}>
@@ -53,12 +82,17 @@ export function StatusHero({ status }: StatusHeroProps) {
         padding: 'var(--space-4) 0',
       }}>
         {/* Status Ring */}
-        <div style={{
-          position: 'relative',
-          width: '100px',
-          height: '100px',
-          marginBottom: 'var(--space-6)',
-        }}>
+        <div
+          class="status-ring"
+          data-animating={isAnimating ? 'true' : 'false'}
+          aria-hidden="true"
+          style={{
+            position: 'relative',
+            width: '112px',
+            height: '112px',
+            marginBottom: 'var(--space-3)',
+          }}
+        >
           {/* Outer ring */}
           <div style={{
             position: 'absolute',
@@ -67,8 +101,8 @@ export function StatusHero({ status }: StatusHeroProps) {
             border: `3px solid ${ringColor}`,
             opacity: 0.2,
           }} />
-          {/* Animated arc */}
-          <div style={{
+          {/* Arc: rotates only while work is in progress */}
+          <div class="status-ring__arc" style={{
             position: 'absolute',
             inset: 0,
             borderRadius: '50%',
@@ -76,35 +110,51 @@ export function StatusHero({ status }: StatusHeroProps) {
             borderTopColor: ringColor,
             borderRightColor: ringColor,
             animation: isAnimating ? 'ring-rotate 2s linear infinite' : 'none',
-            transform: isAnimating ? undefined : 'rotate(0deg)',
           }} />
-          {/* Pulse glow */}
-          <div style={{
-            position: 'absolute',
-            inset: '-4px',
-            borderRadius: '50%',
-            '--ring-color': ringColor,
-            animation: 'ring-pulse 2s ease-in-out infinite',
-          } as any} />
+          {/* Pulse glow: only while work is in progress */}
+          {isAnimating && (
+            <div class="status-ring__pulse" style={{
+              position: 'absolute',
+              inset: '-4px',
+              borderRadius: '50%',
+              '--ring-color': ringColor,
+              animation: 'ring-pulse 2s ease-in-out infinite',
+            } as any} />
+          )}
           {/* Center content */}
           <div style={{
             position: 'absolute',
-            inset: 0,
+            inset: '8px',
             display: 'flex',
-            flexDirection: 'column',
             alignItems: 'center',
             justifyContent: 'center',
           }}>
-            <span style={{
+            <span class="status-ring__label" style={{
               fontSize: 'var(--text-xs)',
               color: ringColor,
               fontWeight: 'var(--font-weight-semibold)',
               textTransform: 'uppercase',
-              letterSpacing: '0.05em',
+              letterSpacing: '0.04em',
+              whiteSpace: 'nowrap',
             }}>
-              {ringLabel}
+              {shortLabel}
             </span>
           </div>
+        </div>
+
+        {/* Full status in plain text; announced when it changes. */}
+        <div
+          class="status-hero__detail"
+          role="status"
+          style={{
+            fontSize: 'var(--text-base)',
+            fontWeight: 'var(--font-weight-semibold)',
+            color: 'var(--color-text)',
+            marginBottom: 'var(--space-6)',
+            textAlign: 'center',
+          }}
+        >
+          {ringLabel}
         </div>
 
         {/* Stats Row */}
