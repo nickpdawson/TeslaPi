@@ -81,6 +81,11 @@
   margin-left: var(--space-2);
 }
 
+/* Wrapped rows need vertical spacing; margins stand in for gap (Tesla Chromium). */
+.event-filter-bar > * {
+  margin-bottom: var(--space-2);
+}
+
 .event-filter-btn {
   padding: var(--space-1) var(--space-3);
   font-size: var(--text-xs);
@@ -89,8 +94,8 @@
   color: var(--color-text-secondary);
   border: 1px solid var(--color-border);
   transition: all var(--transition-fast);
-  min-height: 32px;
-  min-width: auto;
+  min-height: 44px;
+  min-width: 44px;
 }
 
 .event-filter-btn:hover {
@@ -396,7 +401,7 @@
 
 .timeline-bar-container {
   position: relative;
-  height: 24px;
+  height: 44px;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -488,10 +493,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
-  min-height: 40px;
-  min-width: 40px;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
   border-radius: var(--radius-full);
   color: rgba(255, 255, 255, 0.7);
   background: none;
@@ -526,7 +531,7 @@
   padding: var(--space-1) var(--space-2);
   font-size: var(--text-xs);
   font-family: var(--font-mono);
-  min-height: 32px;
+  min-height: 44px;
   min-width: 60px;
   cursor: pointer;
 }
@@ -563,16 +568,19 @@
   white-space: nowrap;
 }
 
+/* 44px square hit area; the thumbnail keeps its 36x24 proportions via padding. */
 .layout-option {
-  width: 36px;
-  height: 24px;
-  min-height: 24px;
-  min-width: 36px;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
+  flex-shrink: 0;
   border-radius: 3px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: transparent;
+  background-clip: content-box;
   cursor: pointer;
-  padding: 2px;
+  padding: 10px 4px;
   display: flex;
   flex-wrap: wrap;
   align-content: flex-start;
@@ -707,8 +715,9 @@
   border: 1px solid transparent;
   white-space: nowrap;
   transition: all var(--transition-fast);
-  min-height: 32px;
-  min-width: auto;
+  min-height: 44px;
+  min-width: 44px;
+  flex-shrink: 0;
 }
 
 .camera-selector-btn:hover {
@@ -749,22 +758,31 @@
     display: flex;
   }
 
+  /* Narrow screens: keep every camera on screen (2 columns x 3 rows) rather than a
+     single column that crops five of six cameras out of view. */
   .video-grid-container.layout-grid-2x3,
   .video-grid-container.layout-grid-3x2 {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr 1fr;
   }
 
+  /* The thumbnail row is the only way to switch cameras in this layout, so keep it
+     and let it scroll sideways instead of hiding it. */
   .video-grid-container.layout-front-focus {
-    grid-template-rows: 1fr;
+    grid-template-rows: 3fr 1fr;
   }
 
   .video-grid-container.layout-front-focus .video-thumbnails-row {
-    display: none;
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(110px, 40%);
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
 
   .video-grid-container.layout-side-by-side {
     grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
   }
 
   .video-grid-container.layout-picture-in-picture .video-cell.pip-overlay {
@@ -784,17 +802,12 @@
 }
 
 @media (max-width: 480px) {
-  .playback-btn {
-    width: 36px;
-    height: 36px;
-    min-height: 36px;
-    min-width: 36px;
+  /* Tighter spacing on phones; buttons stay at the 44px touch floor. */
+  .playback-controls {
+    padding: var(--space-1) var(--space-2);
   }
 
-  .playback-btn.primary {
-    width: 44px;
-    height: 44px;
-    min-height: 44px;
-    min-width: 44px;
+  .playback-controls > * + * {
+    margin-left: var(--space-1);
   }
 }

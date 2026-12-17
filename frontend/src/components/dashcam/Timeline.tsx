@@ -1,4 +1,4 @@
-import { useCallback, useRef } from 'preact/hooks';
+import { useCallback, useEffect, useRef } from 'preact/hooks';
 import type { DashcamClip } from '../../api/types';
 import type { PlaybackState } from '../../hooks/useDashcamPlayback';
 
@@ -32,47 +32,79 @@ export function Timeline({ state, clips, onSeek, sentryTriggerTime }: TimelinePr
 
   const progress = totalDuration > 0 ? (state.currentTime / totalDuration) * 100 : 0;
 
-  const getTimeFromEvent = useCallback((e: MouseEvent | TouchEvent) => {
-    if (!trackRef.current) return 0;
-    const rect = trackRef.current.getBoundingClientRect();
-    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
+  // Returns null when the event carries no usable coordinate (touchend/touchcancel,
+  // or a touch list emptied by the browser), so callers skip the seek.
+  const getTimeFromEvent = useCallback((e: MouseEvent | TouchEvent): number | null => {
+    const track = trackRef.current;
+    if (!track) return null;
+    let clientX: number;
+    if ('touches' in e) {
+      const touch = e.touches[0] ?? e.changedTouches?.[0];
+      if (!touch) return null;
+      clientX = touch.clientX;
+    } else {
+      clientX = e.clientX;
+    }
+    const rect = track.getBoundingClientRect();
+    if (!(rect.width > 0)) return null;
     const fraction = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     return fraction * totalDuration;
   }, [totalDuration]);
 
+  const seekFrom = useCallback((e: MouseEvent | TouchEvent) => {
+    const t = getTimeFromEvent(e);
+    if (t !== null) onSeek(t);
+  }, [getTimeFromEvent, onSeek]);
+
+  // Document-level mouse listeners live only for the length of a drag; this holds the
+  // remover so an unmount mid-drag doesn't leak them.
+  const detachMouseRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    detachMouseRef.current?.();
+    draggingRef.current = false;
+  }, []);
+
   const handlePointerDown = useCallback((e: MouseEvent) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    detachMouseRef.current?.();
     draggingRef.current = true;
-    const time = getTimeFromEvent(e);
-    onSeek(time);
+    seekFrom(e);
 
     const handleMove = (me: MouseEvent) => {
-      if (draggingRef.current) {
-        const t = getTimeFromEvent(me);
-        onSeek(t);
-      }
+      if (draggingRef.current) seekFrom(me);
     };
 
-    const handleUp = () => {
+    const detach = () => {
       draggingRef.current = false;
       document.removeEventListener('mousemove', handleMove);
-      document.removeEventListener('mouseup', handleUp);
+      document.removeEventListener('mouseup', detach);
+      detachMouseRef.current = null;
     };
 
     document.addEventListener('mousemove', handleMove);
-    document.addEventListener('mouseup', handleUp);
-  }, [getTimeFromEvent, onSeek]);
+    document.addEventListener('mouseup', detach);
+    detachMouseRef.current = detach;
+  }, [seekFrom]);
 
   const handleTouchStart = useCallback((e: TouchEvent) => {
+    // Multi-touch (pinch) is not a scrub.
+    if (e.touches.length !== 1) {
+      draggingRef.current = false;
+      return;
+    }
     draggingRef.current = true;
-    onSeek(getTimeFromEvent(e));
-  }, [getTimeFromEvent, onSeek]);
+    seekFrom(e);
+  }, [seekFrom]);
 
   // Touch drag: touch events keep targeting the element the touch started on, so a
   // continuous scrub works without document listeners. touch-action:none (below)
   // stops the page from scrolling under the finger.
   const handleTouchMove = useCallback((e: TouchEvent) => {
-    if (draggingRef.current) onSeek(getTimeFromEvent(e));
-  }, [getTimeFromEvent, onSeek]);
+    if (!draggingRef.current) return;
+    if (e.cancelable) e.preventDefault();
+    seekFrom(e);
+  }, [seekFrom]);
 
   const handleTouchEnd = useCallback(() => {
     draggingRef.current = false;
@@ -109,6 +141,7 @@ export function Timeline({ state, clips, onSeek, sentryTriggerTime }: TimelinePr
         aria-valuemin={0}
         aria-valuemax={totalDuration}
         aria-valuenow={state.currentTime}
+        aria-valuetext={`${formatTime(state.currentTime)} of ${formatTime(totalDuration)}`}
         tabIndex={0}
       >
         <div class="timeline-bar-track">

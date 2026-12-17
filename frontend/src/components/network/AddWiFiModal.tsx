@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import { Modal } from '../common/Modal';
 import { FormField } from '../common/FormField';
 import { Toggle } from '../common/Toggle';
@@ -20,10 +20,23 @@ export function AddWiFiModal({ open, onClose, onAdd, prefillSsid }: AddWiFiModal
   const [showPassword, setShowPassword] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  // Auto-close timer after a successful add. Cleared on reopen/unmount so a stale
+  // timer can't close a freshly reopened form.
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function clearCloseTimer() {
+    if (closeTimer.current !== null) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  }
+
+  useEffect(() => clearCloseTimer, []);
 
   // Reset the form whenever the modal opens (or the prefill changes). In an EFFECT,
   // not during render — the old setState-in-render pattern could loop/extra-render.
   useEffect(() => {
+    clearCloseTimer();
     if (open) {
       setSsid(prefillSsid ?? '');
       setPassword('');
@@ -32,10 +45,12 @@ export function AddWiFiModal({ open, onClose, onAdd, prefillSsid }: AddWiFiModal
       setHidden(false);
       setShowPassword(false);
       setTestResult(null);
+      setSaving(false);
     }
   }, [open, prefillSsid]);
 
   async function handleSubmit() {
+    if (saving) return;
     if (!ssid.trim()) {
       addNotification('error', 'SSID is required');
       return;
@@ -48,7 +63,11 @@ export function AddWiFiModal({ open, onClose, onAdd, prefillSsid }: AddWiFiModal
       setTestResult({ success: true, message: `Successfully added ${ssid}` });
       addNotification('success', `Added ${ssid}`);
       // Brief delay so the success message is seen, then close.
-      setTimeout(onClose, 1200);
+      clearCloseTimer();
+      closeTimer.current = setTimeout(() => {
+        closeTimer.current = null;
+        onClose();
+      }, 1200);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to add network';
       setTestResult({ success: false, message: msg });
@@ -101,6 +120,8 @@ export function AddWiFiModal({ open, onClose, onAdd, prefillSsid }: AddWiFiModal
                 type="button"
                 class="btn btn--ghost btn--sm input-action-btn"
                 onClick={() => setShowPassword(!showPassword)}
+                aria-pressed={showPassword}
+                aria-controls="add-wifi-password"
               >
                 {showPassword ? 'Hide' : 'Show'}
               </button>
@@ -141,7 +162,10 @@ export function AddWiFiModal({ open, onClose, onAdd, prefillSsid }: AddWiFiModal
           </div>
 
           {testResult && (
-            <div class={`test-result ${testResult.success ? 'test-result--success' : 'test-result--error'}`}>
+            <div
+              role={testResult.success ? 'status' : 'alert'}
+              class={`test-result ${testResult.success ? 'test-result--success' : 'test-result--error'}`}
+            >
               <span class="test-result__icon">{testResult.success ? 'OK' : '!!'}</span>
               {testResult.message}
             </div>

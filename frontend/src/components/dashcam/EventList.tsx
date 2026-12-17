@@ -89,10 +89,12 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
     <>
       <div class="event-list-header">
         <h2>Dashcam Events</h2>
-        <div class="event-filter-bar">
+        {/* Native <button>s: Enter and Space activate them without extra handlers. */}
+        <div class="event-filter-bar" role="group" aria-label="Filter events by type">
           {FILTER_OPTIONS.map(opt => (
             <button
               key={opt.value}
+              type="button"
               class={`event-filter-btn${filter === opt.value ? ' active' : ''}`}
               onClick={() => setFilter(opt.value)}
               aria-pressed={filter === opt.value}
@@ -111,7 +113,14 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
           </div>
         )}
         {error && (
-          <div class="p-4 text-center text-error text-sm">{error}</div>
+          <div class="p-4 text-center text-error text-sm" role="alert">
+            {error}
+            <div style={{ marginTop: 'var(--space-2)' }}>
+              <button type="button" class="event-filter-btn" onClick={() => fetchEvents()}>
+                Retry
+              </button>
+            </div>
+          </div>
         )}
         {!loading && !error && events.length === 0 && (
           <div class="p-4 text-center text-muted text-sm">No events found</div>
@@ -126,7 +135,13 @@ export function EventList({ selectedId, onSelect }: EventListProps) {
                 onClick={() => onSelect(ev)}
                 role="button"
                 tabIndex={0}
-                onKeyDown={(e) => { if (e.key === 'Enter') onSelect(ev); }}
+                aria-pressed={selectedId === ev.id}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                    e.preventDefault();  // Space would otherwise scroll the list
+                    onSelect(ev);
+                  }
+                }}
               >
                 <div class={`event-type-icon ${ev.type}`}>
                   {TYPE_ICONS[ev.type] ?? '?'}
