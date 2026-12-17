@@ -49,6 +49,7 @@ export function SyncProgress({ job, onCancel }: SyncProgressProps) {
   const isPartial = job.status === 'partial';
   const isFailed = job.status === 'failed';
   const isCancelled = job.status === 'cancelled';
+  const isInterrupted = job.status === 'interrupted';
 
   const progress = job.bytes_total > 0
     ? job.bytes_copied / job.bytes_total
@@ -97,7 +98,7 @@ export function SyncProgress({ job, onCancel }: SyncProgressProps) {
               {job.error_message || 'Some files could not be copied; they will retry on the next sync.'}
             </div>
             <div class="text-xs text-muted" style={{ marginTop: 'var(--space-1)' }}>
-              {job.files_copied.toLocaleString()} files copied ({formatBytes(job.bytes_copied)})
+              {job.files_copied.toLocaleString()} of {job.files_total.toLocaleString()} files copied ({formatBytes(job.bytes_copied)})
             </div>
           </div>
         </div>
@@ -110,6 +111,24 @@ export function SyncProgress({ job, onCancel }: SyncProgressProps) {
             <div class="font-semibold" style={{ color: 'var(--color-error)' }}>Sync Failed</div>
             <div class="text-sm text-secondary">
               {job.error_message || 'Unknown error'}
+            </div>
+            <div class="text-xs text-muted" style={{ marginTop: 'var(--space-1)' }}>
+              {job.files_copied.toLocaleString()} of {job.files_total.toLocaleString()} files copied
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isInterrupted && (
+        <div class="sync-progress__done">
+          <ErrorIcon />
+          <div style={{ marginLeft: 'var(--space-3)' }}>
+            <div class="font-semibold" style={{ color: 'var(--color-warning, var(--color-accent))' }}>Sync Interrupted</div>
+            <div class="text-sm text-secondary">
+              {job.error_message || 'The sync stopped before it finished, usually because the service restarted. Run it again to copy the rest.'}
+            </div>
+            <div class="text-xs text-muted" style={{ marginTop: 'var(--space-1)' }}>
+              {job.files_copied.toLocaleString()} of {job.files_total.toLocaleString()} files copied
             </div>
           </div>
         </div>

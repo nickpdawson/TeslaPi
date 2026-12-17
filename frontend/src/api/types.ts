@@ -209,11 +209,15 @@ export interface MusicLibraryStats {
   total_albums: number;
   total_tracks: number;
   total_size: number;
+  synced_tracks?: number;
+  unsynced_tracks?: number;
+  last_indexed_at?: string | null;
+  index_complete?: boolean | null;
 }
 
 export interface MusicSyncJob {
   id: number;
-  status: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  status: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted';
   mode: string;
   paths_json: string;
   files_total: number;
@@ -233,6 +237,10 @@ export interface MusicIndexingStatus {
   started_at: number | null;
   completed_at: number | null;
   error: string | null;
+  walked_artists?: number;
+  total_artists?: number;
+  skipped_artists?: number;
+  complete?: boolean | null;
 }
 
 export interface MusicBrowseItem {
