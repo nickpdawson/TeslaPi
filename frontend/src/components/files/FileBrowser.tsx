@@ -14,6 +14,41 @@ const DRIVES: { id: Drive; label: string; icon: string }[] = [
   { id: 'boombox', label: 'Boombox', icon: 'boombox' },
 ];
 
+export const MOBILE_QUERY = '(max-width: 767px)';
+const MOBILE_MAX_WIDTH = 767;
+
+/**
+ * Tracks the mobile breakpoint live. Uses matchMedia where it exists (with the
+ * older addListener API as a fallback for old Tesla Chromium) and a resize listener
+ * otherwise.
+ */
+export function useIsMobile(): boolean {
+  const read = () => {
+    if (typeof window === 'undefined') return false;
+    if (typeof window.matchMedia === 'function') return window.matchMedia(MOBILE_QUERY).matches;
+    return window.innerWidth <= MOBILE_MAX_WIDTH;
+  };
+  const [isMobile, setIsMobile] = useState(read);
+
+  useEffect(() => {
+    const update = () => setIsMobile(read());
+    update();
+    if (typeof window.matchMedia === 'function') {
+      const mql = window.matchMedia(MOBILE_QUERY);
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', update);
+        return () => mql.removeEventListener('change', update);
+      }
+      mql.addListener(update);
+      return () => mql.removeListener(update);
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  return isMobile;
+}
+
 interface FileBrowserProps {
   path?: string;
   matches?: Record<string, string>;
@@ -25,7 +60,10 @@ export function FileBrowser(_props: FileBrowserProps) {
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [, setParentPath] = useState<string | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  // Desktop: tree pane shown beside the list. Mobile: tree is a drawer, closed by default.
   const [showTree, setShowTree] = useState(true);
+  const [treeDrawerOpen, setTreeDrawerOpen] = useState(false);
+  const isMobile = useIsMobile();
   const [audioSrc, setAudioSrc] = useState<{ url: string; name: string } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploads, setUploads] = useState<UploadItem[]>([]);
@@ -228,8 +266,20 @@ export function FileBrowser(_props: FileBrowserProps) {
     }
   }
 
-  // Check if viewport is mobile-ish
-  const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+  // Leaving the mobile layout closes the drawer so it doesn't reappear later.
+  useEffect(() => {
+    if (!isMobile) setTreeDrawerOpen(false);
+  }, [isMobile]);
+
+  function toggleTree() {
+    if (isMobile) setTreeDrawerOpen((v) => !v);
+    else setShowTree((v) => !v);
+  }
+
+  function navigateFromDrawer(path: string) {
+    setTreeDrawerOpen(false);
+    navigate(path);
+  }
 
   return (
     <div
@@ -258,8 +308,10 @@ export function FileBrowser(_props: FileBrowserProps) {
         {/* Mobile tree toggle */}
         <button
           class="fb__tool-btn fb__tree-toggle"
-          onClick={() => setShowTree((v) => !v)}
-          aria-label="Toggle tree"
+          onClick={toggleTree}
+          aria-label="Show folders"
+          aria-expanded={isMobile ? treeDrawerOpen : showTree}
+          aria-controls="fb-tree"
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="3" y1="12" x2="21" y2="12" />
@@ -376,11 +428,32 @@ export function FileBrowser(_props: FileBrowserProps) {
       {/* Split pane */}
       <div class="fb__panes">
         {showTree && !isMobile && (
-          <div class="fb__tree-pane">
+          <div class="fb__tree-pane" id="fb-tree">
             <FileTree drive={drive} currentPath={currentPath} onNavigate={navigate} />
           </div>
         )}
         {showTree && !isMobile && <div class="fb__divider" />}
+        {isMobile && treeDrawerOpen && (
+          <>
+            <div class="fb__tree-backdrop" onClick={() => setTreeDrawerOpen(false)} />
+            <div class="fb__tree-drawer" id="fb-tree" role="dialog" aria-label="Folders">
+              <div class="fb__tree-drawer-header">
+                <span class="text-sm font-medium">Folders</span>
+                <button
+                  class="fb__tool-btn"
+                  onClick={() => setTreeDrawerOpen(false)}
+                  aria-label="Close folders"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
+              </div>
+              <FileTree drive={drive} currentPath={currentPath} onNavigate={navigateFromDrawer} />
+            </div>
+          </>
+        )}
         <div class="fb__list-pane">
           <FileList
             entries={entries}

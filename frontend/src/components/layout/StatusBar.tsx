@@ -20,11 +20,7 @@ export function StatusBar() {
   }
 
   return (
-    <div style={{
-      display: 'flex',
-      alignItems: 'center',
-      marginRight: 'var(--space-4)',
-    }}>
+    <div class="status-bar" role="status" aria-label={label} title={label}>
       <span
         style={{
           width: '8px',
@@ -37,7 +33,7 @@ export function StatusBar() {
           boxShadow: `0 0 6px ${color}`,
         }}
       />
-      <span style={{
+      <span class="status-bar__label" style={{
         fontSize: 'var(--text-xs)',
         color: 'var(--color-text-muted)',
         fontWeight: 'var(--font-weight-medium)',
