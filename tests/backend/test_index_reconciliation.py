@@ -5,6 +5,7 @@ reset synced=0 on changed files, and PRUNE files removed from the share — othe
 stale rows cause rsync link_stat failures (partial syncs) forever.
 """
 import asyncio
+import errno
 import os
 import sqlite3
 
@@ -174,24 +175,94 @@ def test_partial_walk_checkpoints_healthy_artists_and_skips_prune(real_index, tm
     assert _setting(real_index, "music_index_last_completed_at") is None
 
 
-def test_unlistable_subdir_counts_as_skipped_artist(real_index, tmp_path):
-    # os.walk swallows listdir errors by default; the indexer must not.
+def _chmod_000(path):
+    os.chmod(path, 0)
+    if os.access(path, os.R_OK):
+        os.chmod(path, 0o755)
+        pytest.skip("running as a user that ignores permissions")
+
+
+def test_unreadable_album_skips_only_that_album(real_index, tmp_path):
+    # teslapi#11: one EACCES album must not cost the artist's other albums.
     share = tmp_path / "share"
-    _track(share, "Alpha/One/01.mp3")
-    _track(share, "Bravo/Locked/02.mp3")
+    a, _, _ = _track(share, "Alpha/One/01.mp3")
+    b1, _, _ = _track(share, "Bravo/Open/01.mp3")
+    b2, _, _ = _track(share, "Bravo/Open/CD2/02.mp3")
+    _track(share, "Bravo/Locked/03.mp3")
     _seed(real_index, [STALE])
     locked = share / "Bravo" / "Locked"
-    os.chmod(locked, 0)
+    _chmod_000(locked)
     try:
-        if os.access(locked, os.R_OK):
-            pytest.skip("running as a user that ignores permissions")
         stats = asyncio.run(music_index.index_library(str(share), real_index))
     finally:
         os.chmod(locked, 0o755)
 
-    assert stats["complete"] is False
+    rows = _rows(real_index)
+    assert a in rows and b1 in rows and b2 in rows
+    assert "/Bravo/Locked/03.mp3" not in rows
+    assert STALE[0] in rows                      # no pruning
+    assert stats["skipped_subdirs"] == 1
+    assert stats["skipped_artists"] == 0
+    assert stats["walked_artists"] == stats["total_artists"] == 2
+    assert stats["complete"] is False and stats["removed"] == 0
+    st = music_index.get_indexing_status()
+    assert st["skipped_subdirs"] == 1 and st["complete"] is False
+    assert "1 subfolders could not be read" in st["error"]
+    assert _setting(real_index, "music_index_complete") == "false"
+    assert _setting(real_index, "music_index_last_completed_at") is None
+
+
+def test_unreadable_artist_dir_skips_artist_others_index(real_index, tmp_path):
+    share = tmp_path / "share"
+    a, _, _ = _track(share, "Alpha/One/01.mp3")
+    _track(share, "Bravo/Two/02.mp3")
+    _seed(real_index, [STALE])
+    locked = share / "Bravo"
+    _chmod_000(locked)
+    try:
+        stats = asyncio.run(music_index.index_library(str(share), real_index))
+    finally:
+        os.chmod(locked, 0o755)
+
+    rows = _rows(real_index)
+    assert a in rows
+    assert STALE[0] in rows
     assert stats["skipped_artists"] == 1
-    assert STALE[0] in _rows(real_index)
+    assert stats["skipped_subdirs"] == 0
+    assert stats["walked_artists"] == 1
+    assert stats["complete"] is False
+    assert "1 artist folders could not be read" in music_index.get_indexing_status()["error"]
+    assert _setting(real_index, "music_index_complete") == "false"
+
+
+@pytest.mark.parametrize("err", [errno.EIO, errno.ESTALE, errno.ENOTCONN, errno.ENOENT])
+def test_subdir_transport_error_aborts_artist(real_index, tmp_path, monkeypatch, err):
+    share = tmp_path / "share"
+    a, _, _ = _track(share, "Alpha/One/01.mp3")
+    _track(share, "Bravo/Good/01.mp3")
+    _track(share, "Bravo/Bad/02.mp3")
+    _seed(real_index, [STALE])
+
+    bad = str(share / "Bravo" / "Bad")
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        if os.fspath(path) == bad:
+            raise OSError(err, os.strerror(err), bad)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    stats = asyncio.run(music_index.index_library(str(share), real_index))
+    monkeypatch.undo()
+
+    rows = _rows(real_index)
+    assert a in rows
+    assert not any(p.startswith("/Bravo/") for p in rows)   # whole artist dropped
+    assert STALE[0] in rows
+    assert stats["skipped_artists"] == 1
+    assert stats["skipped_subdirs"] == 0
+    assert stats["complete"] is False and stats["removed"] == 0
+    assert _setting(real_index, "music_index_complete") == "false"
 
 
 def test_stat_error_writes_no_zero_rows_and_skips_prune(real_index, tmp_path, monkeypatch):
@@ -246,6 +317,7 @@ def test_complete_walk_prunes_preserves_and_reports(real_index, tmp_path):
     assert st["complete"] is True and st["error"] is None and st["active"] is False
     assert st["walked_artists"] == st["total_artists"] == 3
     assert st["indexed_files"] == st["total_files"] == 3
+    assert st["skipped_subdirs"] == 0 and stats["skipped_subdirs"] == 0
     assert _setting(real_index, "music_index_complete") == "true"
     last = _setting(real_index, "music_index_last_completed_at")
     assert last and last.endswith("+00:00")
@@ -281,7 +353,7 @@ def test_cancel_clears_active(real_index, tmp_path, monkeypatch):
     def slow(mountpoint, artist):
         import time
         time.sleep(0.5)
-        return [], 0
+        return [], 0, 0
 
     monkeypatch.setattr(music_index, "_walk_artist", slow)
 

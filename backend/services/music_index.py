@@ -35,6 +35,7 @@ def _fresh_state() -> dict:
         "total_artists": 0,
         "skipped_artists": 0,
         "stat_errors": 0,
+        "skipped_subdirs": 0,
         "complete": None,
     }
 
@@ -111,16 +112,20 @@ def _list_artists(mountpoint: str) -> list[str]:
     return sorted(names, key=str.lower)
 
 
-def _raise_walk_error(exc: OSError) -> None:
-    raise exc
+def _walk_artist(mountpoint: str, artist_name: str) -> tuple[list[dict], int, int]:
+    """Walk one artist directory. Returns (files, stat_error_count, skipped_subdir_count).
 
+    os.walk swallows listing errors by default, which would make a half-read
+    artist look complete and let pruning delete the unread part, so errors are
+    handled explicitly:
 
-def _walk_artist(mountpoint: str, artist_name: str) -> tuple[list[dict], int]:
-    """Walk one artist directory. Returns (files, stat_error_count).
-
-    Raises OSError if any directory under the artist can't be listed. os.walk
-    swallows those errors by default, which would make a half-read artist look
-    complete and let pruning delete the unread part.
+    - The artist directory itself can't be listed: raise OSError (artist skipped).
+    - A subfolder fails with a permission error (EACCES/EPERM): log it, count it,
+      and keep walking its siblings. One locked album on the share must not cost
+      every other album by that artist. The caller still treats the run as
+      incomplete and skips pruning.
+    - A subfolder fails with any other OSError (ENOTCONN, ESTALE, EIO, ENOENT on a
+      lost mount, ...): raise, so a dropped CIFS share stops the artist cleanly.
 
     Files whose stat() fails are left out rather than recorded as size 0 / mtime 0.
     """
@@ -128,8 +133,19 @@ def _walk_artist(mountpoint: str, artist_name: str) -> tuple[list[dict], int]:
     artist_path = os.path.join(mountpoint, artist_name)
     files: list[dict] = []
     stat_errors = 0
+    skipped_subdirs = 0
 
-    for root, dirs, filenames in os.walk(artist_path, onerror=_raise_walk_error):
+    def on_walk_error(exc: OSError) -> None:
+        nonlocal skipped_subdirs
+        if exc.filename is not None and os.path.normpath(exc.filename) == os.path.normpath(artist_path):
+            raise exc
+        if isinstance(exc, PermissionError):  # EACCES / EPERM
+            logger.warning("Skipping unreadable subfolder %s: %s", exc.filename, exc)
+            skipped_subdirs += 1
+            return
+        raise exc
+
+    for root, dirs, filenames in os.walk(artist_path, onerror=on_walk_error):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
 
         rel_root = os.path.relpath(root, mountpoint)
@@ -161,7 +177,7 @@ def _walk_artist(mountpoint: str, artist_name: str) -> tuple[list[dict], int]:
                 "modified_at": st.st_mtime,
             })
 
-    return files, stat_errors
+    return files, stat_errors, skipped_subdirs
 
 
 async def index_library(mountpoint: str, db_path: str) -> dict:
@@ -233,14 +249,17 @@ async def _index_share(mountpoint: str, db_path: str, state: dict) -> dict:
         for idx, artist in enumerate(artists):
             pending = 0
             try:
-                files, stat_errors = await asyncio.to_thread(_walk_artist, mountpoint, artist)
+                files, stat_errors, skipped_subdirs = await asyncio.to_thread(
+                    _walk_artist, mountpoint, artist
+                )
             except OSError as exc:
                 logger.warning("Failed to walk artist '%s': %s", artist, exc)
                 state["skipped_artists"] += 1
-                files, stat_errors = [], 0
+                files, stat_errors, skipped_subdirs = [], 0, 0
             else:
                 state["walked_artists"] += 1
             state["stat_errors"] += stat_errors
+            state["skipped_subdirs"] += skipped_subdirs
 
             for f in files:
                 seen.add(f["path"])
@@ -279,16 +298,22 @@ async def _index_share(mountpoint: str, db_path: str, state: dict) -> dict:
 
             if (idx + 1) % 50 == 0:
                 logger.info(
-                    "Indexed artist %d/%d: %s (%d files, %d skipped artists, %d stat errors)",
+                    "Indexed artist %d/%d: %s (%d files, %d skipped artists, "
+                    "%d skipped subfolders, %d stat errors)",
                     idx + 1, len(artists), artist, len(seen),
-                    state["skipped_artists"], state["stat_errors"],
+                    state["skipped_artists"], state["skipped_subdirs"], state["stat_errors"],
                 )
 
         await db.commit()
 
         problems = []
+        unreadable = []
         if state["skipped_artists"]:
-            problems.append(f"{state['skipped_artists']} artist folders could not be read")
+            unreadable.append(f"{state['skipped_artists']} artist folders")
+        if state["skipped_subdirs"]:
+            unreadable.append(f"{state['skipped_subdirs']} subfolders")
+        if unreadable:
+            problems.append(" and ".join(unreadable) + " could not be read")
         if state["stat_errors"]:
             problems.append(f"{state['stat_errors']} files could not be stat'ed")
         if state["walked_artists"] != state["total_artists"]:
@@ -335,6 +360,7 @@ async def _index_share(mountpoint: str, db_path: str, state: dict) -> dict:
         "total_artists": state["total_artists"],
         "skipped_artists": state["skipped_artists"],
         "stat_errors": state["stat_errors"],
+        "skipped_subdirs": state["skipped_subdirs"],
     }
     logger.info("Indexing finished: %s", stats)
 
